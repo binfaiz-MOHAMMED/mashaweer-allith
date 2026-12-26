@@ -102,3 +102,6 @@ h1{font-size:33px;line-height:1.25}h2{font-size:23px;line-height:1.35}.shop h3{f
 .wrap>h2.gap:first-child{margin-top:0}
 @media(max-width:375px){.cat:not(:first-child) .art{width:74px;height:74px}.cat:not(:first-child) span{font-size:19px}}
 .front+.wrap{padding-bottom:84px}
+.mapwrap{position:relative;border-radius:18px;overflow:hidden;background:#D9E6E3}.map{height:190px;z-index:0;font:12px Readex}.map.big{height:min(52dvh,430px)}.pinfix{position:absolute;left:50%;top:50%;transform:translate(-50%,-100%);pointer-events:none;z-index:2;line-height:0;filter:drop-shadow(0 3px 3px #0004)}
+.offers .line{flex-wrap:wrap;align-items:center;padding:14px 0}.offers .btns{width:100%;margin-top:2px}.ava.sm{width:48px;height:48px;font-size:26px;border:0}.big{font:400 32px/1 var(--title);color:var(--act)}.big small{font-size:17px}
+.code{text-align:center!important;font-size:30px;letter-spacing:10px;font-weight:600;min-height:64px}

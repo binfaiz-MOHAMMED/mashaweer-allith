@@ -28,6 +28,13 @@ create table if not exists orders(id serial primary key, customer_id int not nul
 alter table orders add column if not exists problem bool not null default false;
 alter table orders add column if not exists ask jsonb;
 alter table orders add column if not exists receiver text not null default '';
+alter table users add column if not exists verified bool not null default false;
+alter table users add column if not exists lat float8; alter table users add column if not exists lng float8; alter table users add column if not exists short_address text not null default '';
+alter table orders add column if not exists short_address text not null default '';
+create table if not exists codes(user_id int primary key references users(id) on delete cascade, code text not null, expires timestamptz not null, tries int not null default 0, sent bool not null default false, auto bool not null default false, created timestamptz default now());
+create table if not exists offers(order_id int not null references orders(id) on delete cascade, driver_id int not null references users(id) on delete cascade, fee numeric(7,2) not null, created timestamptz default now(), primary key(order_id,driver_id));
+insert into offers(order_id,driver_id,fee) select id,driver_id,fee from orders where fee_status='offered' and driver_id is not null on conflict do nothing;
+update orders set driver_id=null,fee=null,fee_status=null where fee_status='offered';
 create index if not exists orders_c on orders(customer_id); create index if not exists orders_s on orders(shop_id);
 create index if not exists orders_d on orders(driver_id); create index if not exists orders_st on orders(status);
 create index if not exists products_s on products(shop_id);
@@ -93,7 +100,8 @@ async function login(user) {
   return { token, user: await me(user.id) };
 }
 async function me(id) {
-  const u = await one('select id,role,name,phone,area,address,online from users where id=$1', [id]);
+  const u = await one('select id,role,name,phone,area,address,online,verified,lat,lng,short_address from users where id=$1', [id]);
+  if (u.role !== 'customer') u.verified = true;
   if (u.role === 'shop') u.shop = await one('select * from shops where owner_id=$1', [id]);
   return u;
 }
@@ -114,12 +122,15 @@ async function session(req) {
 
 // ---- الطلبات
 const OSEL = `select o.*, s.name shop_name, s.category, s.area shop_area, s.maps_url shop_maps, s.image_id shop_image, s.owner_id, su.phone shop_phone,
-  c.name customer_name, c.phone customer_phone, d.name driver_name, d.phone driver_phone
+  c.name customer_name, c.phone customer_phone, d.name driver_name, d.phone driver_phone, (c.verified or c.role<>'customer') customer_verified,
+  case when o.driver_id is null then (select coalesce(json_agg(json_build_object('driver',f.driver_id,'name',fu.name,'phone',fu.phone,'fee',f.fee,'done',(select count(*) from orders z where z.driver_id=f.driver_id and z.status='done')) order by f.fee,f.created),'[]') from offers f join users fu on fu.id=f.driver_id and fu.active and fu.role='driver' where f.order_id=o.id) else '[]' end offers
   from orders o join shops s on s.id=o.shop_id join users su on su.id=s.owner_id join users c on c.id=o.customer_id left join users d on d.id=o.driver_id `;
 function view(o, u) {
   const r = { ...o }; delete r.declined; delete r.owner_id;
-  if (u.role === 'driver' && o.driver_id !== u.id) for (const k of ['customer_name', 'customer_phone', 'receiver', 'address', 'lat', 'lng', 'driver_name', 'driver_phone', 'history', 'fee', 'fee_status']) delete r[k];
-  if (u.role === 'shop') for (const k of ['lat', 'lng', 'address', 'receiver']) delete r[k];
+  if (u.role === 'driver') r.my_fee = o.offers.find(f => f.driver === u.id)?.fee ?? null;
+  if (!['customer', 'admin'].includes(u.role)) delete r.offers;
+  if (u.role === 'driver' && o.driver_id !== u.id) for (const k of ['customer_name', 'customer_phone', 'receiver', 'short_address', 'address', 'lat', 'lng', 'driver_name', 'driver_phone', 'history', 'fee', 'fee_status']) delete r[k];
+  if (u.role === 'shop') for (const k of ['lat', 'lng', 'address', 'receiver', 'short_address']) delete r[k];
   return r;
 }
 const canSee = (o, u) => u.role === 'admin' || (u.role === 'customer' && o.customer_id === u.id) || (u.role === 'shop' && o.shop_id === u.shop_id) ||
@@ -200,17 +211,6 @@ const ACTIONS = {
     if (o.status !== 'quoted') bad('الطلب ليس بانتظار موافقتك');
     await start(o); notify(o.owner_id, 'وافق الزبون على السعر', `الطلب رقم ${o.id}، ابدأ التجهيز`, o.id);
   }],
-  fee_ok: ['customer', async (o, u, b) => {
-    if (o.fee_status !== 'offered' || Number(b.fee) !== o.fee) bad('السعر تغيّر، حدّث الصفحة', 409);
-    await move(o, { fee_status: 'agreed' }, `fee_status='offered' and driver_id=?`, [o.driver_id]);
-    notify(o.driver_id, 'وافق الزبون على أجرك', `${o.fee} ريال للطلب رقم ${o.id}`, o.id);
-  }],
-  fee_no: ['customer', async o => {
-    if (o.fee_status !== 'offered') bad('لا يوجد سعر معروض');
-    await move(o, { driver_id: null, fee: null, fee_status: null, declined: [...o.declined, o.driver_id] }, `fee_status='offered' and driver_id=?`, [o.driver_id]);
-    notify(o.driver_id, 'ما ناسب الزبون الأجر', `رجع الطلب رقم ${o.id} لبقية السائقين`, o.id);
-    o.declined.push(o.driver_id); await toDrivers(o);
-  }],
   confirm: ['customer', async o => {
     if (!['onway', 'delivered'].includes(o.status)) bad('الطلب ما تسلّم بعد');
     await move(o, { status: 'done', problem: false }, 'true', [], 'customer');
@@ -252,21 +252,28 @@ const ACTIONS = {
     await move(o, { status: 'delivered' }); notify(o.customer_id, 'أكّد استلام طلبك', `${o.shop_name} يقول إنه سلّمك الطلب`, o.id);
   }],
   // السائق
+  // عرض سعر من السائق، والزبون يختار من بين العروض
   claim: ['driver', async (o, u, b) => {
-    if (!inPool(o, u)) bad('سبقك سائق ثاني على هذا الطلب', 409);
-    const fee = money(b.fee, 'أجر التوصيل');
-    await move(o, { driver_id: u.id, fee, fee_status: 'offered' }, 'driver_id is null');
-    notify(o.customer_id, 'سائق جاهز لطلبك', `${u.name} طلب ${fee} ريال أجر التوصيل`, o.id);
+    if (!inPool(o, u)) bad('الزبون اختار سائقًا ثانيًا لهذا الطلب', 409);
+    const fee = money(b.fee, 'أجر التوصيل'), old = o.offers.find(f => f.driver === u.id);
+    await q('insert into offers(order_id,driver_id,fee) values($1,$2,$3) on conflict(order_id,driver_id) do update set fee=$3', [o.id, u.id, fee]); touch();
+    notify(o.customer_id, old ? 'سائق عدّل عرضه' : 'عرض توصيل جديد', `${u.name} يوصل طلبك رقم ${o.id} بـ ${fee} ريال`, o.id);
   }],
-  refee: ['driver', async (o, u, b) => {
-    if (o.driver_id !== u.id || o.fee_status !== 'offered') bad('ما يتغير الأجر بعد الموافقة');
-    const fee = money(b.fee, 'أجر التوصيل');
-    await move(o, { fee }, `fee_status='offered' and driver_id=?`, [u.id]); notify(o.customer_id, 'السائق عدّل الأجر', `${fee} ريال للطلب رقم ${o.id}`, o.id);
+  unclaim: ['driver', async (o, u) => {
+    if (o.driver_id) bad('الزبون اختار السائق، حدّث الصفحة', 409);
+    await q('delete from offers where order_id=$1 and driver_id=$2', [o.id, u.id]); touch();
+  }],
+  choose: ['customer', async (o, u, b) => {
+    if (o.driver_id || !POOL.includes(o.status)) bad('ما يمكن اختيار سائق الآن', 409);
+    const f = o.offers.find(x => x.driver === Number(b.driver)); if (!f) bad('السائق سحب عرضه، اختر غيره', 409); if (f.fee !== Number(b.fee)) bad('السائق عدّل سعره، راجعه ثم اختر', 409);
+    await move(o, { driver_id: f.driver, fee: f.fee, fee_status: 'agreed' }, 'driver_id is null');
+    notify(f.driver, 'الزبون اختارك', `الطلب رقم ${o.id} من ${o.shop_name}، أجرك ${f.fee} ريال`, o.id);
+    for (const x of o.offers) if (x.driver !== f.driver) notify(x.driver, 'الزبون اختار سائقًا ثانيًا', `الطلب رقم ${o.id} من ${o.shop_name}`);
   }],
   release: ['driver', async (o, u) => {
     if (o.driver_id !== u.id || !POOL.includes(o.status) || (o.category === 'laundry' && o.status !== 'waiting')) bad('ما يمكن الاعتذار الآن، تواصل مع الإدارة');
-    await move(o, { driver_id: null, fee: null, fee_status: null, declined: [...o.declined, u.id] }, 'driver_id=?', [u.id]);
-    notify(o.customer_id, 'اعتذر السائق', 'ندور لك سائق ثاني', o.id); o.declined.push(u.id); await toDrivers(o);
+    await move(o, { driver_id: null, fee: null, fee_status: null, declined: [...o.declined, u.id] }, 'driver_id=?', [u.id]); await q('delete from offers where order_id=$1 and driver_id=$2', [o.id, u.id]);
+    notify(o.customer_id, 'اعتذر السائق', 'اختر سائقًا ثانيًا من العروض', o.id); o.declined.push(u.id); await toDrivers(o);
   }],
   collect: ['driver', async (o, u) => {
     if (o.driver_id !== u.id || o.status !== 'waiting') bad('ما يمكن الآن'); if (pending(o)) bad('الزبون طلب تعديلًا، انتظر رد المحل');
@@ -293,8 +300,8 @@ const ACTIONS = {
   }],
   unassign: ['admin', async o => {
     if (!o.driver_id || !POOL.includes(o.status)) bad('ما يمكن سحب السائق في هذه المرحلة');
-    await move(o, { driver_id: null, fee: null, fee_status: null, declined: [...o.declined, o.driver_id] }, 'driver_id=?', [o.driver_id]);
-    notify(o.driver_id, 'سحبت الإدارة الطلب', `الطلب رقم ${o.id}`, o.id); notify(o.customer_id, 'ندور لك سائق ثاني', `الطلب رقم ${o.id}`, o.id); o.declined.push(o.driver_id); await toDrivers(o);
+    await move(o, { driver_id: null, fee: null, fee_status: null, declined: [...o.declined, o.driver_id] }, 'driver_id=?', [o.driver_id]); await q('delete from offers where order_id=$1 and driver_id=$2', [o.id, o.driver_id]);
+    notify(o.driver_id, 'سحبت الإدارة الطلب', `الطلب رقم ${o.id}`, o.id); notify(o.customer_id, 'اختر سائقًا ثانيًا', `الطلب رقم ${o.id}`, o.id); o.declined.push(o.driver_id); await toDrivers(o);
   }],
 };
 async function start(o) {
@@ -311,6 +318,22 @@ const swapImage = async (b, old) => {
   if (!b.image) return old;
   const id = await saveImage(b.image); if (old) await q('delete from images where id=$1', [old]); return id;
 };
+// ---- تأكيد رقم الجوال بكود واتساب
+// إذا وُضعت مفاتيح واتساب للأعمال يُرسل الكود تلقائيًا، وإلا ترسله الإدارة بضغطة من لوحتها
+const WA = env.WA_TOKEN && env.WA_PHONE_ID && env.WA_TEMPLATE;
+async function waSend(phone, code) {
+  const r = await fetch(`${env.WA_API || 'https://graph.facebook.com/v23.0'}/${env.WA_PHONE_ID}/messages`, { method: 'POST', signal: AbortSignal.timeout(12000), headers: { Authorization: 'Bearer ' + env.WA_TOKEN, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ messaging_product: 'whatsapp', recipient_type: 'individual', to: phone.replace(/^0/, '966'), type: 'template', template: { name: env.WA_TEMPLATE, language: { code: env.WA_LANG || 'ar' },
+      components: [{ type: 'body', parameters: [{ type: 'text', text: code }] }, { type: 'button', sub_type: 'url', index: '0', parameters: [{ type: 'text', text: code }] }] } }) });
+  if (!r.ok) throw new Error('WhatsApp ' + r.status + ' ' + (await r.text()).slice(0, 300));
+}
+async function newCode(id) {
+  const x = await one('select name,phone from users where id=$1', [id]), code = String(crypto.randomInt(100000, 1000000)); let auto = false;
+  if (WA) try { await waSend(x.phone, code); auto = true; } catch (e) { console.error(e.message); }
+  await q(`insert into codes(user_id,code,expires,sent,auto) values($1,$2,now()+$3::interval,$4,$4) on conflict(user_id) do update set code=$2,expires=now()+$3::interval,sent=$4,auto=$4,tries=0,created=now()`, [id, code, auto ? '10 minutes' : '24 hours', auto]);
+  touch(); if (!auto) await tellAdmin('زبون ينتظر كود التأكيد', `${x.name}، ${x.phone}. أرسل له الكود من صفحة الزبائن`);
+}
+const shortOf = v => { const s = latin(v).toUpperCase().replace(/[\s-]/g, ''); if (s && !/^[A-Z]{4}\d{4}$/.test(s)) bad('العنوان المختصر 4 حروف إنجليزية ثم 4 أرقام، مثل ABCD1234'); return s; };
 const need = (u, ...roles) => { if (!u) bad('سجّل دخولك أولًا', 401); if (roles.length && !roles.includes(u.role)) bad('هذه الصفحة ليست لحسابك', 403); };
 const int = v => { const n = Number(v); if (!Number.isInteger(n) || n < 1 || n > 2147483647) bad('غير موجود', 404); return n; };
 // إنشاء حساب محل أو سائق: لو الرقم مسجل كزبون يتحول حسابه
@@ -337,7 +360,11 @@ async function api(req, url, b) {
     limit('r' + ip, 40, 60);
     const name = txt(b.name, 60, 'اسمك', true), phone = phoneOf(b.phone), pass = await hashPass(passOf(b.password));
     const x = await one('insert into users(role,name,phone,pass,area,address) values($1,$2,$3,$4,$5,$6) on conflict(phone) do nothing returning id', ['customer', name, phone, pass, txt(b.area, 60), txt(b.address, 300)]);
-    if (!x) bad('هذا الجوال مسجل من قبل، سجّل دخولك'); return login(x);
+    if (x) { await newCode(x.id); return login(x); }
+    // رقم سُجّل ولم يؤكده أحد ولا عليه طلبات: يأخذه من يملك الجوال فعلًا
+    const o = await one(`select id from users u where phone=$1 and role='customer' and active and not verified and not exists(select 1 from orders where customer_id=u.id)`, [phone]);
+    if (!o) bad('هذا الجوال مسجل من قبل، سجّل دخولك');
+    limit('g' + phone, 5, 60); await dropSessions(o.id); await q('update users set name=$1,pass=$2,area=$3 where id=$4', [name, pass, txt(b.area, 60), o.id]); await newCode(o.id); return login(o);
   }
   if (k === 'GET home') {
     const [a, shops] = await Promise.all([one(`select value from settings where key='areas'`),
@@ -354,12 +381,33 @@ async function api(req, url, b) {
   if (k === 'GET notify') {
     const since = Number(url.searchParams.get('since') || 0);
     if (!busy.has(u.id)) busy.set(u.id, !!(await one(`select 1 where exists(select 1 from orders where customer_id=$1 and not status = any($2)) or ` + ({
-      driver: `exists(select 1 from users where id=$1 and online) or exists(select 1 from orders where driver_id=$1 and not status = any($2))`,
+      driver: `exists(select 1 from users where id=$1 and online) or exists(select 1 from orders where driver_id=$1 and not status = any($2)) or exists(select 1 from offers f join orders o on o.id=f.order_id where f.driver_id=$1 and o.driver_id is null and not o.status = any($2))`,
       shop: `exists(select 1 from shops where owner_id=$1 and (open or exists(select 1 from orders where shop_id=shops.id and not status = any($2))))`,
       admin: `exists(select 1 from users where id=$1 and online) or exists(select 1 from orders where not status = any($2))` }[u.as || u.role] || 'false'), [u.id, DONE])));
     return { rev, last: lastEv, active: busy.get(u.id), events: since ? (events.get(u.id) || []).filter(e => e.id > since) : [] };
   }
   if (k === 'GET me') return mine();
+  if (['verify', 'resend', 'phone'].includes(p[0])) {
+    need(u, 'customer'); const x = await one('select u.verified,u.phone,c.code,c.sent,c.auto,c.tries,c.expires<now() old from users u left join codes c on c.user_id=u.id where u.id=$1', [u.id]);
+    if (u.as || x.verified) return { verified: true };
+    if (M === 'GET') { if (!x.code) { await newCode(u.id); return { phone: x.phone, sent: !!(await one('select sent from codes where user_id=$1', [u.id])).sent }; } return { phone: x.phone, sent: x.sent, old: x.old }; }
+    if (k === 'POST resend') { limit('c' + u.id, 4, 60); await newCode(u.id); return {}; }
+    if (k === 'POST phone') { limit('c' + u.id, 4, 60); const ph = phoneOf(b.phone); if (await one('select 1 from users where phone=$1 and id<>$2', [ph, u.id])) bad('هذا الجوال مسجل لحساب ثاني'); await q('update users set phone=$1 where id=$2', [ph, u.id]); await newCode(u.id); return {}; }
+    if (k === 'POST verify') {
+      const c = latin(b.code).replace(/\D/g, ''); if (c.length !== 6) bad('الكود 6 أرقام');
+      const t = await one('update codes set tries=tries+1 where user_id=$1 and tries<5 and expires>now() returning code', [u.id]); if (!t) bad('انتهى الكود، اطلب كودًا جديدًا');
+      if (!crypto.timingSafeEqual(Buffer.from(t.code), Buffer.from(c))) bad('الكود غير صحيح، تأكد منه');
+      await q('update users set verified=true where id=$1', [u.id]); await q('delete from codes where user_id=$1', [u.id]); touch(); return { verified: true };
+    }
+  }
+  // العنوان الوطني من الموقع، يعمل إذا وُضع مفتاح NA_KEY من api.address.gov.sa
+  if (k === 'GET short') {
+    if (!env.NA_KEY) return {}; const la = Number(url.searchParams.get('lat')), ln = Number(url.searchParams.get('lng')); if (!(Math.abs(la) <= 90 && Math.abs(ln) <= 180)) bad('الموقع غير صحيح'); limit('n' + u.id, 10, 60);
+    try {
+      const r = await fetch(`${env.NA_API || 'https://apina.address.gov.sa/NationalAddress/v3.1'}/address/address-geocode?language=A&format=JSON&encode=utf8&lat=${la}&long=${ln}&api_key=${encodeURIComponent(env.NA_KEY)}`, { signal: AbortSignal.timeout(9000) }), a = (await r.json()).Addresses?.[0] || {};
+      const s = String(a.ShortAddress || a.shortAddress || '').toUpperCase(); return { short: /^[A-Z]{4}\d{4}$/.test(s) ? s : '', text: [a.BuildingNumber, a.Street, a.District].filter(Boolean).join('، ').slice(0, 200) };
+    } catch (e) { console.error('NA', e.message); return {}; }
+  }
   if (k === 'GET mystats') {
     const [w, sum, id] = u.role === 'driver' ? ['driver_id', 'fee', u.id] : u.role === 'shop' ? ['shop_id', 'total', u.shop_id] : ['customer_id', 'total', u.id];
     return one(`select count(*) filter (where status='done')::int done, count(*) filter (where not status = any($2))::int running, coalesce(sum(${sum}) filter (where status='done'),0)::float8 money from orders where ${w}=$1`, [id, DONE]);
@@ -373,14 +421,15 @@ async function api(req, url, b) {
   }
   if (k === 'DELETE me') {
     need(u, 'customer'); if (u.as) bad('حذف هذا الحساب يكون عن طريق الإدارة'); if (await one('select 1 from orders where customer_id=$1 and not status = any($2)', [u.id, DONE])) bad('عندك طلب جاري، احذف الحساب بعد ما ينتهي');
-    await dropSessions(u.id); await q(`update orders set address='',receiver='',lat=null,lng=null,note='' where customer_id=$1`, [u.id]);
-    await q(`update users set name='حساب محذوف',phone=$1,pass=$2,area='',address='',active=false where id=$3`, ['x' + u.id, dummy, u.id]); return {};
+    await dropSessions(u.id); await q(`update orders set address='',receiver='',short_address='',lat=null,lng=null,note='' where customer_id=$1`, [u.id]);
+    await q(`update users set name='حساب محذوف',phone=$1,pass=$2,area='',address='',lat=null,lng=null,short_address='',active=false where id=$3`, ['x' + u.id, dummy, u.id]); return {};
   }
   if (k === 'POST online') { need(u, 'driver', 'admin'); await q('update users set online=$1 where id=$2', [!!b.online, u.id]); touch(); return me(u.id); }
   if (k === 'POST open') { need(u, 'shop'); await q('update shops set open=$1 where owner_id=$2', [!!b.open, u.id]); touch(); return me(u.id); }
 
   if (k === 'POST orders' && !p[1]) {
     need(u, 'customer');
+    if (!u.as && !(await one('select verified from users where id=$1', [u.id])).verified) bad('أكّد رقم جوالك أولًا', 403);
     const s = await one('select * from shops where id=$1 and active', [int(b.shop)]);
     if (!s) bad('المحل غير موجود', 404); if (!s.open) bad('المحل مغلق الآن');
     if ((await one(`select count(*)::int n from orders where customer_id=$1 and status='new'`, [u.id])).n >= 5) bad('عندك طلبات كثيرة بانتظار الرد');
@@ -398,11 +447,12 @@ async function api(req, url, b) {
     const priced = items.length && !written;
     const delivery = s.category !== 'carwash' && !!b.delivery;
     const area = txt(b.area, 60, 'الحي', delivery), address = txt(b.address, 300, 'وصف البيت', delivery);
+    const short = delivery ? shortOf(b.short) : '';
     const receiver = delivery && String(b.receiver || '').trim() ? phoneOf(b.receiver) : '';
     const num = (v, m) => typeof v === 'number' && Math.abs(v) <= m ? v : null, lat = delivery ? num(b.lat, 90) : null, lng = delivery ? num(b.lng, 180) : null;
-    const o = await one(`insert into orders(customer_id,shop_id,delivery,items,note,total,area,address,lat,lng,history,receiver) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) returning id`,
-      [u.id, s.id, delivery, JSON.stringify(items), note, priced ? Math.round(total * 100) / 100 : null, delivery ? area : '', delivery ? address : '', lat, lng, JSON.stringify([{ s: 'new', t: new Date().toISOString() }]), receiver]);
-    if (delivery) await q('update users set area=$1,address=$2 where id=$3', [area, address, u.id]);
+    const o = await one(`insert into orders(customer_id,shop_id,delivery,items,note,total,area,address,lat,lng,history,receiver,short_address) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) returning id`,
+      [u.id, s.id, delivery, JSON.stringify(items), note, priced ? Math.round(total * 100) / 100 : null, delivery ? area : '', delivery ? address : '', lat, lng, JSON.stringify([{ s: 'new', t: new Date().toISOString() }]), receiver, short]);
+    if (delivery) await q('update users set area=$1,address=$2,lat=$3,lng=$4,short_address=$5 where id=$6', [area, address, lat, lng, short, u.id]);
     touch(); notify(s.owner_id, 'طلب جديد', `الطلب رقم ${o.id} من ${u.name}`, o.id); await tellAdmin('طلب جديد في التطبيق', `الطلب رقم ${o.id}: ${u.name} من ${s.name}`, o.id); return o;
   }
   if (k === 'GET orders' && !p[1]) {
@@ -436,7 +486,7 @@ async function api(req, url, b) {
   // الإدارة
   need(u, 'admin');
   if (k === 'GET stats') return one(`select (select count(*)::int from orders where (created at time zone 'Asia/Riyadh')::date=(now() at time zone 'Asia/Riyadh')::date) today,
-    (select count(*)::int from orders where not status = any($1)) running, (select count(*)::int from orders where problem) problems, (select count(*)::int from shops where active) shops,
+    (select count(*)::int from orders where not status = any($1)) running, (select count(*)::int from orders where problem) problems, (select count(*)::int from codes c join users cu on cu.id=c.user_id where not cu.verified and not c.sent and c.expires>now()) codes, (select count(*)::int from shops where active) shops,
     (select count(*)::int from users where role='driver' and active) drivers, (select count(*)::int from users where role='driver' and active and online) online, (select count(*)::int from users where role='customer' and active) customers`, [DONE]);
   if (k === 'GET shops') return q('select s.*,u.phone,u.name person from shops s join users u on u.id=s.owner_id order by s.id desc');
   if (k === 'POST shops') {
@@ -454,8 +504,9 @@ async function api(req, url, b) {
     const r = await tx(async c => { const uid = await staff(c, 'shop', b); return (await c.query('insert into shops(name,category,area,maps_url,about,hours,mode,image_id,owner_id) values($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id', [...v, img, uid])).rows[0]; });
     touch(); return r;
   }
-  if (k === 'GET users') return q(`select u.id,u.role,u.name,u.phone,u.area,u.active,u.online,(select count(*)::int from orders o where (case when u.role='driver' then o.driver_id else o.customer_id end)=u.id and o.status='done') done
-    from users u where role=$1 and phone not like 'x%' order by id desc limit 500`, [url.searchParams.get('role') === 'driver' ? 'driver' : 'customer']);
+  if (k === 'GET users') return q(`select u.id,u.role,u.name,u.phone,u.area,u.active,u.online,u.verified,c.code,c.sent code_sent,c.auto code_auto,(select count(*)::int from orders o where (case when u.role='driver' then o.driver_id else o.customer_id end)=u.id and o.status='done') done
+    from users u left join codes c on c.user_id=u.id and c.expires>now() and not u.verified where role=$1 and phone not like 'x%' order by id desc limit 500`, [url.searchParams.get('role') === 'driver' ? 'driver' : 'customer']);
+  if (k === 'POST codesent') { const x = await one('update codes set sent=true where user_id=$1 returning user_id', [int(p[1])]); if (!x) bad('الزبون أكّد رقمه أو انتهى الكود', 409); touch(); notify(x.user_id, 'وصلك كود التأكيد', 'افتح واتساب وانسخ الكود من رسالة الإدارة'); return {}; }
   if (k === 'POST drivers') { const id = await tx(c => staff(c, 'driver', b)); return { id }; }
   if (k === 'POST users') {
     const x = await one(`select * from users where id=$1 and role in ('driver','customer')`, [int(p[1])]); if (!x) bad('الحساب غير موجود', 404);
@@ -472,12 +523,12 @@ async function api(req, url, b) {
 
 // ---- الملفات
 const FILES = {};
-for (const [f, t] of Object.entries({ 'index.html': 'text/html; charset=utf-8', 'app.js': 'text/javascript; charset=utf-8', 'icons.js': 'text/javascript; charset=utf-8', 'style.css': 'text/css; charset=utf-8', 'font-ar.woff2': 'font/woff2', 'font-lat.woff2': 'font/woff2', 'font-title.woff2': 'font/woff2', 'icon.png': 'image/png', 'manifest.json': 'application/manifest+json' })) {
+for (const [f, t] of Object.entries({ 'index.html': 'text/html; charset=utf-8', 'app.js': 'text/javascript; charset=utf-8', 'icons.js': 'text/javascript; charset=utf-8', 'style.css': 'text/css; charset=utf-8', 'font-ar.woff2': 'font/woff2', 'font-lat.woff2': 'font/woff2', 'font-title.woff2': 'font/woff2', 'leaflet.js': 'text/javascript; charset=utf-8', 'leaflet.css': 'text/css; charset=utf-8', 'icon.png': 'image/png', 'manifest.json': 'application/manifest+json' })) {
   if (!fs.existsSync(path.join(__dirname, f))) { console.warn('ملف ناقص في المستودع:', f); continue; }
   const d = fs.readFileSync(path.join(__dirname, f)); FILES['/' + (f === 'index.html' ? '' : f)] = { d, t, tag: '"' + sha(d).slice(0, 16) + '"', gz: /text|json/.test(t) ? zlib.gzipSync(d) : null };
 }
-const HEAD = { 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer',
-  'Content-Security-Policy': "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" };
+const HEAD = { 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Content-Security-Policy': "default-src 'self'; img-src 'self' data: blob: https://tile.openstreetmap.org; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" };
 const body = req => new Promise((ok, no) => { let n = 0; const c = []; req.on('data', d => { n += d.length; if (n > 700000) { no(new Err(413, 'الملف كبير')); req.destroy(); } else c.push(d); }); req.on('end', () => { try { const j = c.length ? JSON.parse(Buffer.concat(c)) : {}; ok(j && typeof j === 'object' ? j : {}); } catch { no(new Err(400, 'بيانات غير صالحة')); } }); req.on('error', no); });
 
 http.createServer(async (req, res) => {
