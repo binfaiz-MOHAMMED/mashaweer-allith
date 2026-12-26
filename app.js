@@ -5,7 +5,7 @@ const I = n => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n]
 const sar = n => `<span class="price num">${Number(n).toLocaleString('en', { maximumFractionDigits: 2 })} ريال</span>`;
 const store = { get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } }, set(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, JSON.stringify(v)); } catch {} } };
 const CAT = { market: ['سوبر ماركت وبقالات', 'سوبر ماركت'], restaurant: ['مطاعم', 'مطعم'], cafe: ['بوفيهات وكافتيريا', 'بوفيه'], laundry: ['مغاسل ملابس', 'مغسلة ملابس'], carwash: ['مغاسل سيارات', 'مغسلة سيارات'] };
-const ST = { new: ['بانتظار المحل', 'warn'], quoted: ['بانتظار موافقة الزبون', 'warn'], waiting: ['بانتظار استلام الملابس', ''], collected: ['الملابس في الطريق للمغسلة', ''], preparing: ['قيد التجهيز', ''], ready: ['جاهز', 'ok'], onway: ['في الطريق', 'ok'], done: ['تم', 'ok'], rejected: ['اعتذر المحل', 'bad'], cancelled: ['ملغي', 'bad'] };
+const ST = { new: ['بانتظار المحل', 'warn'], quoted: ['بانتظار موافقة الزبون', 'warn'], waiting: ['بانتظار استلام الملابس', ''], collected: ['الملابس في الطريق للمغسلة', ''], preparing: ['قيد التجهيز', ''], ready: ['جاهز', 'ok'], onway: ['في الطريق', 'ok'], delivered: ['بانتظار تأكيد الاستلام', 'warn'], done: ['تم', 'ok'], rejected: ['اعتذر المحل', 'bad'], cancelled: ['ملغي', 'bad'] };
 const DONE = ['done', 'rejected', 'cancelled'];
 let token = store.get('token'), me = null, home = null, cart = store.get('cart') || { shop: null, items: {} }, last = 0, rev = 0, form = {}, cur = {}, timer, route = '';
 
@@ -33,16 +33,18 @@ const sheet = h => { $('#sheet').innerHTML = `<div role="dialog" aria-modal="tru
 const shut = () => { $('#sheet').hidden = true; $('#sheet').innerHTML = ''; };
 let yes = null;
 const ask = (t, p, ok, f, badBtn) => { yes = f; sheet(`<h2>${t}</h2><p class="mut">${p}</p><div class="btns"><button class="btn ${badBtn ? 'bad' : ''}" data-a="yes">${ok}</button><button class="btn sec" data-a="shut">رجوع</button></div>`); };
-window.appBack = () => { if (!$('#sheet').hidden) { shut(); return true; } const root = ['', 'home', 'orders', 'me', 'pool', 'products', 'shops', 'drivers', 'more']; if (['', start()].includes(route)) return false; if (root.includes(route)) go(start()); else history.length > 1 ? history.back() : go(start()); return true; };
+window.appBack = () => { if (!$('#sheet').hidden) { shut(); return true; } const root = ['', 'home', 'orders', 'me', 'pool', 'products', 'shops', 'drivers', 'more']; if (['', 'choose', start()].includes(route)) return false; if (root.includes(route)) go(start()); else history.length > 1 ? history.back() : go(start()); return true; };
 
+const setAs = async v => { store.set('as', v ? 1 : null); try { me = await api('me'); } catch (e) { store.set('as', v ? null : 1); throw e; } };
+const BACK = { admin: ['gear', 'الإدارة'], driver: ['truck', 'سائق'], shop: ['store', 'محلي'] };
 const start = () => !me || me.role === 'customer' ? 'home' : me.role === 'driver' ? 'pool' : 'orders';
 const NAV = { guest: [['home', 'home', 'الرئيسية'], ['cart', 'cart', 'السلة'], ['login', 'me', 'دخول']], customer: [['home', 'home', 'الرئيسية'], ['cart', 'cart', 'السلة'], ['orders', 'orders', 'طلباتي'], ['me', 'me', 'حسابي']],
   shop: [['orders', 'orders', 'الطلبات'], ['products', 'box', 'الأصناف'], ['me', 'store', 'محلي']], driver: [['pool', 'bell', 'المتاحة'], ['orders', 'truck', 'مشاويري'], ['me', 'me', 'حسابي']],
   admin: [['orders', 'orders', 'الطلبات'], ['shops', 'store', 'المحلات'], ['drivers', 'truck', 'السائقون'], ['more', 'gear', 'المزيد']] };
 const cartN = () => Object.values(cart.items).reduce((a, b) => a + b, 0);
 function nav() {
-  $('#nav').hidden = false;
-  $('#nav').innerHTML = NAV[me ? me.role : 'guest'].map(([h, i, t]) => `<button data-go="${h}" class="${route === h ? 'on' : ''}" ${route === h ? 'aria-current="page"' : ''}>${I(i)}${t}${h === 'cart' && cartN() ? `<i>${cartN()}</i>` : ''}</button>`).join('') + (me?.admin ? `<button data-a="asadmin">${I('gear')}الإدارة</button>` : '');
+  $('#nav').hidden = route === 'choose';
+  $('#nav').innerHTML = NAV[me ? me.role : 'guest'].map(([h, i, t]) => `<button data-go="${h}" class="${route === h ? 'on' : ''}" ${route === h ? 'aria-current="page"' : ''}>${I(i)}${t}${h === 'cart' && cartN() ? `<i>${cartN()}</i>` : ''}</button>`).join('') + (me?.as ? `<button data-a="asback">${I(BACK[me.as][0])}${BACK[me.as][1]}</button>` : me?.role === 'driver' ? `<button data-a="ascust">${I('cart')}زبون</button>` : '');
 }
 const bar = (t, back = true, extra = '') => `<header class="bar">${back ? `<button class="ib" data-a="back" aria-label="رجوع">${I('back')}</button>` : ''}<h1>${t}</h1>${extra}</header>`;
 const empty = (i, t, p, b = '') => `<div class="empty">${I(i)}<h2>${t}</h2><p>${p}</p>${b}</div>`;
@@ -53,11 +55,16 @@ const PHONE = 'type="tel" inputmode="tel" dir="ltr" placeholder="05xxxxxxxx" aut
 const time = t => new Date(t).toLocaleString('ar-SA-u-ca-gregory-nu-latn', { weekday: 'short', hour: 'numeric', minute: '2-digit' });
 
 const shopCard = s => `<button class="card tap row ${s.open ? '' : 'closed'}" data-go="shop/${s.id}">${pic(s.image_id, s.category)}<span class="sp"><h3>${esc(s.name)}</h3><span class="mut">${esc([CAT[s.category][1], s.area].filter(Boolean).join('، '))}</span></span>${s.open ? I('go') : '<span class="tag">مغلق</span>'}</button>`;
-const orderCard = o => { const s = ST[o.status]; return `<button class="card" data-go="order/${o.id}"><span class="row">${pic(o.shop_image, o.category)}<span class="sp"><h3>${esc(me.role === 'shop' ? o.customer_name : o.shop_name)}</h3><span class="mut num">رقم ${o.id}، ${time(o.created)}</span></span><span class="tag ${s[1]}">${me.role === 'customer' && o.fee_status === 'offered' ? 'وافق على الأجر' : s[0]}</span></span></button>`; };
+const orderCard = o => { const s = o.problem ? ['بلاغ مشكلة', 'bad'] : ST[o.status]; return `<button class="card" data-go="order/${o.id}"><span class="row">${pic(o.shop_image, o.category)}<span class="sp"><h3>${esc(me.role === 'shop' ? o.customer_name : o.shop_name)}</h3><span class="mut num">رقم ${o.id}، ${time(o.created)}</span>${me.role === 'admin' ? `<span class="mut" style="display:block">${esc(o.customer_name)}${o.driver_name ? '، السائق ' + esc(o.driver_name) : ''}</span><span hidden>${esc([o.customer_phone, o.shop_phone, o.driver_phone].join(' '))}</span>` : ''}</span><span class="tag ${s[1]}">${me.role === 'customer' && o.fee_status === 'offered' ? 'وافق على الأجر' : s[0]}</span></span></button>`; };
 const list = a => `<div class="stack">${a.join('')}</div>`;
 
 // ---- الصفحات
 const V = {
+  async choose() {
+    if (!me || (me.as || me.role) !== 'driver') return go(start());
+    const c = (a, cls, i, t, p) => `<button class="card row" style="padding:22px 16px" data-a="${a}"><span class="t ${cls}" style="width:64px;height:64px">${I(i)}</span><span class="sp"><h2>${t}</h2><span class="mut">${p}</span></span>${I('go')}</button>`;
+    return `<header class="hero"><h1>أهلًا ${esc(me.name)}</h1><p>كيف تبغى تدخل الآن؟</p></header><div class="wrap stack" style="margin-top:-44px;position:relative">${c('asback', 'driver', 'truck', 'سائق', me.online ? 'أنت متصل وتوصلك المشاوير' : 'استقبل المشاوير ووصّل الطلبات')}${c('ascust', 'market', 'cart', 'زبون', 'اطلب لك أو لأهلك من محلات الليث')}<p class="mut">تقدر تبدّل بينهم في أي وقت من الشريط السفلي.</p></div>`;
+  },
   async home() {
     home = await api('home');
     return `<header class="hero"><h1>مشاوير الليث</h1><p>اطلب من محلات الليث، والسائق يجيبها لك</p></header>
@@ -96,11 +103,11 @@ const V = {
   },
   async orders() {
     if (!me) return go('login');
-    const a = await api('orders'), mine = me.role === 'driver' ? a.filter(o => o.driver_name) : a, on = mine.filter(o => !DONE.includes(o.status)), off = mine.filter(o => DONE.includes(o.status));
+    const a = await api('orders'), mine = me.role === 'driver' ? a.filter(o => o.driver_name) : a, on = mine.filter(o => !DONE.includes(o.status)), off = mine.filter(o => DONE.includes(o.status)), prob = me.role === 'admin' ? on.filter(o => o.problem) : [];
     let top = '';
-    if (me.role === 'admin') { const s = await api('stats'); top = `<div class="stats num"><div><b>${s.today}</b><span class="mut">طلبات اليوم</span></div><div><b>${s.running}</b><span class="mut">جارية</span></div><div><b>${s.shops}</b><span class="mut">محلات</span></div><div><b>${s.online}<small class="mut">/${s.drivers}</small></b><span class="mut">سائق متصل</span></div><div><b>${s.customers}</b><span class="mut">زبائن</span></div></div>`; }
+    if (me.role === 'admin') { const s = await api('stats'); top = `<div class="stats num"><div><b>${s.today}</b><span class="mut">طلبات اليوم</span></div><div><b>${s.running}</b><span class="mut">جارية</span></div><div><b>${s.shops}</b><span class="mut">محلات</span></div><div><b>${s.online}<small class="mut">/${s.drivers}</small></b><span class="mut">سائق متصل</span></div><div><b>${s.customers}</b><span class="mut">زبائن</span></div></div>${a.length ? '<input class="in" style="margin-top:14px" type="search" data-find placeholder="ابحث برقم الطلب أو الاسم أو الجوال" aria-label="بحث في الطلبات">' : ''}`; }
     if (me.role === 'shop') { me = await api('me'); top = `<button class="card row" data-a="open"><span class="sp"><h3>${me.shop.open ? 'المحل مفتوح ويستقبل الطلبات' : 'المحل مغلق'}</h3><span class="mut">${me.shop.open ? 'اضغط للإغلاق' : 'اضغط للفتح'}</span></span><span class="sw ${me.shop.open ? 'on' : ''}"></span></button>`; }
-    return bar({ customer: 'طلباتي', shop: 'طلبات ' + esc(me.shop?.name), driver: 'مشاويري', admin: 'لوحة الإدارة' }[me.role], false) + `<div class="wrap">${top}${on.length ? `<h2 class="gap">جارية</h2>${list(on.map(orderCard))}` : ''}${off.length ? `<h2 class="gap">سابقة</h2>${list(off.map(orderCard))}` : ''}${!mine.length ? empty('orders', 'ما فيه طلبات', { customer: 'طلباتك بتظهر هنا.', shop: 'أول ما يطلب زبون بيوصلك تنبيه.', driver: 'خذ مشوارًا من صفحة المتاحة.', admin: 'أضف المحلات والسائقين، وبعدها تبدأ الطلبات.' }[me.role]) : ''}</div>`;
+    return bar({ customer: 'طلباتي', shop: 'طلبات ' + esc(me.shop?.name), driver: 'مشاويري', admin: 'لوحة الإدارة' }[me.role], false) + `<div class="wrap">${top}${prob.length ? `<h2 class="gap">بلاغات تحتاج متابعتك</h2>${list(prob.map(orderCard))}` : ''}${on.length > prob.length ? `<h2 class="gap">جارية</h2>${list(on.filter(o => !prob.includes(o)).map(orderCard))}` : ''}${off.length ? `<h2 class="gap">سابقة</h2>${list(off.map(orderCard))}` : ''}${!mine.length ? empty('orders', 'ما فيه طلبات', { customer: 'طلباتك بتظهر هنا.', shop: 'أول ما يطلب زبون بيوصلك تنبيه.', driver: 'خذ مشوارًا من صفحة المتاحة.', admin: 'أضف المحلات والسائقين، وبعدها تبدأ الطلبات.' }[me.role]) : ''}</div>`;
   },
   async pool() {
     if (me?.role !== 'driver') return go(start());
@@ -110,17 +117,19 @@ const V = {
     ${a.length ? '' : empty('truck', 'ما فيه مشاوير الآن', 'خلك متصل، ويوصلك تنبيه أول ما ينزل مشوار.')}</div>`;
   },
   async order(id) {
-    if (!me) return go('login'); const o = cur.order = await api('orders/' + id), r = me.role, own = r !== 'driver' || o.driver_name;
+    if (!me) return go('login'); let got;
+    try { got = await api('orders/' + id); } catch (e) { if (e.code !== 404 || (!me.as && me.role === 'customer')) throw e; const was = !!me.as; await setAs(!was); try { got = await api('orders/' + id); } catch (x) { await setAs(was); throw x; } } // الطلب قد يكون في الصفة الثانية للحساب
+    const o = cur.order = got, r = me.role, own = r !== 'driver' || o.driver_name;
     const call = (t, n, p) => p ? `<div class="line" style="align-items:center"><div class="sp"><span class="mut">${t}</span><h3>${esc(n)}</h3></div><a class="ib market" href="tel:${p}" aria-label="اتصال">${I('phone')}</a><a class="ib market" target="_blank" href="https://wa.me/${p.replace(/^0/, '966')}?text=${encodeURIComponent('بخصوص الطلب رقم ' + o.id + ' في مشاوير الليث')}" aria-label="واتساب">${I('chat')}</a></div>` : '';
     const map = o.lat != null ? `https://www.google.com/maps/search/?api=1&query=${o.lat},${o.lng}` : '';
     return bar('الطلب رقم ' + o.id) + `<div class="wrap stack">${nowCard(o)}
       <div class="card"><h2>الطلب</h2>${o.items.map(i => `<div class="line"><b class="num">${i.qty}×</b><span class="sp">${esc(i.name)}</span>${sar(i.price * i.qty)}</div>`).join('')}${o.note ? `<div class="line" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(o.note)}</div>` : ''}
         <div class="line"><span class="sp">${esc(o.shop_name)}</span>${o.total == null ? '<span class="mut">بانتظار تسعير المحل</span>' : sar(o.total)}</div>${o.fee != null ? `<div class="line"><span class="sp">أجر السائق ${o.fee_status === 'offered' ? '(بانتظار الموافقة)' : ''}</span>${sar(o.fee)}</div>` : ''}
         ${o.total != null && (o.fee_status === 'agreed' || !o.delivery) ? `<div class="line"><b class="sp">الإجمالي نقدًا</b>${sar(o.total + (o.fee || 0))}</div>` : ''}</div>
-      ${own ? `<div class="card">${call('المحل', o.shop_name, r !== 'shop' && o.shop_phone)}${call('الزبون', o.customer_name, r !== 'customer' && o.customer_phone)}${call('السائق', o.driver_name, r !== 'driver' && o.driver_phone)}</div>` : ''}
-      ${o.delivery ? `<div class="card"><h2>التوصيل</h2>${o.shop_maps && r !== 'shop' ? `<div class="line"><a href="${esc(o.shop_maps)}" target="_blank">موقع ${esc(o.shop_name)}</a></div>` : ''}<div class="line"><span>${esc(o.area)}${o.address ? '، ' + esc(o.address) : ''}</span></div>${map ? `<a class="btn sec w" target="_blank" href="${map}">${I('pin')}موقع الزبون على الخريطة</a>` : ''}</div>` : `<div class="card row">${I('store')}<span>${o.category === 'carwash' ? 'الخدمة عند المغسلة' : 'الزبون يستلم من المحل'}</span></div>`}
+      ${own ? `<div class="card">${call('المحل', o.shop_name, r !== 'shop' && o.shop_phone)}${call('الزبون', o.customer_name, r !== 'customer' && o.customer_phone)}${call('المستلم', 'الشخص اللي يستلم الطلب', r !== 'customer' && o.receiver)}${call('السائق', o.driver_name, r !== 'driver' && o.driver_phone)}</div>` : ''}
+      ${o.delivery ? `<div class="card"><h2>التوصيل</h2>${o.shop_maps && r !== 'shop' ? `<div class="line"><a href="${esc(o.shop_maps)}" target="_blank">موقع ${esc(o.shop_name)}</a></div>` : ''}<div class="line"><span>${esc(o.area)}${o.address ? '، ' + esc(o.address) : ''}</span></div>${o.receiver && r === 'customer' ? `<div class="line"><span class="sp">جوال المستلم</span><span class="num">${esc(o.receiver)}</span></div>` : ''}${map ? `<a class="btn sec w" target="_blank" href="${map}">${I('pin')}موقع الزبون على الخريطة</a>` : ''}</div>` : `<div class="card row">${I('store')}<span>${o.category === 'carwash' ? 'الخدمة عند المغسلة' : 'الزبون يستلم من المحل'}</span></div>`}
       ${o.history ? `<div class="card">${steps(o)}</div>` : ''}
-      ${r === 'admin' && !DONE.includes(o.status) ? `<div class="btns">${o.driver_name && ['waiting', 'preparing', 'ready'].includes(o.status) ? '<button class="btn sec" data-a="act" data-v="unassign">سحب السائق</button>' : ''}<button class="btn bad" data-a="act" data-v="admin_cancel">إلغاء الطلب</button></div>` : ''}</div>`;
+      ${r === 'admin' && !DONE.includes(o.status) ? `<div class="btns">${o.driver_name && ['waiting', 'preparing', 'ready'].includes(o.status) ? '<button class="btn sec" data-a="act" data-v="unassign">سحب السائق</button>' : ''}${o.status === 'delivered' ? '<button class="btn" data-a="act" data-v="admin_done">إنهاء كمكتمل</button>' : ''}<button class="btn bad" data-a="act" data-v="admin_cancel">إلغاء الطلب</button></div>` : ''}</div>`;
   },
   async login() { return bar('تسجيل الدخول', false) + `<form class="wrap stack" data-f="login"><p>الزبائن والمحلات والسائقون يدخلون من هنا.</p>${field('رقم الجوال', 'phone', '', PHONE)}${field('كلمة المرور', 'password', '', 'type="password" dir="ltr" autocomplete="current-password" required')}<button class="btn w">دخول</button><button type="button" class="btn sec w" data-go="register">زبون جديد؟ أنشئ حسابًا</button><p class="mut">نسيت كلمة المرور؟ تواصل مع الإدارة من صفحة <a href="#about">عن التطبيق</a>.</p></form>`; },
   async register() { home ||= await api('home'); return bar('حساب جديد') + `<form class="wrap stack" data-f="register">${field('الاسم', 'name', '', 'autocomplete="name" required maxlength="60"')}${field('رقم الجوال', 'phone', '', PHONE)}${field('كلمة المرور', 'password', '', 'type="password" dir="ltr" autocomplete="new-password" required minlength="6"', '6 خانات أو أكثر')}${areaSel()}<button class="btn w">إنشاء الحساب</button><p class="mut">نستخدم اسمك وجوالك وعنوانك لتوصيل طلباتك فقط، ويشوفها المحل والسائق اللي ينفذ الطلب.</p></form>`; },
@@ -129,11 +138,11 @@ const V = {
     const alerts = window.Native && me.role !== 'admin' && me.role !== 'customer' ? `<button class="card row" data-a="battery">${I('bell')}<span class="sp"><h3>خل التنبيهات توصل والشاشة مقفلة</h3><span class="mut">اسمح للتطبيق يشتغل في الخلفية</span></span>${I('go')}</button>` : '';
     return bar(me.role === 'shop' ? 'محلي' : 'حسابي', false) + `<div class="wrap stack"><div class="card row"><span class="t ${me.role === 'shop' ? me.shop.category : 'driver'}">${I(me.role === 'shop' ? 'store' : me.role === 'driver' ? 'truck' : 'me')}</span><div class="sp"><h2>${esc(me.shop?.name || me.name)}</h2><p class="mut num" dir="ltr" style="text-align:right">${esc(me.phone)}</p></div></div>${alerts}
     ${me.role === 'customer' ? `<form class="card stack" data-f="me">${field('الاسم', 'name', me.name, 'required maxlength="60"')}${areaSel(me.area)}${field('وصف البيت', 'address', me.address, 'maxlength="300"')}<button class="btn sec w">حفظ</button></form>` : ''}
-    ${me.role === 'shop' ? '<p class="mut">لتعديل اسم المحل أو جواله أو صورته، تواصل مع الإدارة.</p>' : ''}
+    ${me.role === 'shop' ? `<button class="card row" data-a="ascust"><span class="t market">${I('cart')}</span><span class="sp"><h3>اطلب كزبون</h3><span class="mut">من نفس حسابك</span></span>${I('go')}</button><p class="mut">لتعديل اسم المحل أو جواله أو صورته، تواصل مع الإدارة.</p>` : ''}
     <button class="card row" data-a="pw">${I('gear')}<span class="sp">تغيير كلمة المرور</span>${I('go')}</button><button class="card row" data-go="about">${I('info')}<span class="sp">عن التطبيق</span>${I('go')}</button><button class="card row" data-a="logout">${I('out')}<span class="sp">تسجيل الخروج</span></button>
-    ${me.role === 'customer' && !me.admin ? '<button class="card row" style="color:var(--bad)" data-a="delme">' + I('trash') + '<span class="sp">حذف حسابي</span></button>' : ''}</div>`;
+    ${me.role === 'customer' && !me.as ? '<button class="card row" style="color:var(--bad)" data-a="delme">' + I('trash') + '<span class="sp">حذف حسابي</span></button>' : ''}</div>`;
   },
-  async about() { return bar('عن التطبيق') + `<div class="wrap stack"><div class="card" style="text-align:center;padding:28px 16px"><img src="/icon.png" width="88" height="88" alt="" style="border-radius:22px"><h1 style="margin-top:10px">مشاوير الليث</h1><p class="mut">يجمع محلات محافظة الليث وسائقيها في مكان واحد</p></div><div class="card"><div class="line"><span class="sp mut">إعداد</span><b>محمد فايز المهداوي</b></div><div class="line"><span class="sp mut">للتواصل</span><a href="mailto:binfaiz@gmail.com">binfaiz@gmail.com</a></div><div class="line"><span class="sp mut">الإصدار</span><span class="num">1.0</span></div></div></div>`; },
+  async about() { return bar('عن التطبيق') + `<div class="wrap stack"><div class="card" style="text-align:center;padding:28px 16px"><img src="/icon.png" width="88" height="88" alt="" style="border-radius:22px"><h1 style="margin-top:10px">مشاوير الليث</h1><p class="mut">يجمع محلات محافظة الليث وسائقيها في مكان واحد</p></div><div class="card"><div class="line"><span class="sp mut">إعداد</span><b>محمد فايز المهداوي</b></div><div class="line"><span class="sp mut">للتواصل</span><a href="mailto:binfaiz@gmail.com">binfaiz@gmail.com</a></div><div class="line"><span class="sp mut">الإصدار</span><span class="num">1.1</span></div></div></div>`; },
   // المحل
   async products(id) {
     const sid = me?.role === 'shop' ? me.shop.id : id; if (!sid) return go(start());
@@ -155,7 +164,7 @@ const V = {
     ${s.id ? `<label class="card row"><span class="sp"><h3>ظاهر في التطبيق</h3><span class="mut">إذا طفيته يختفي المحل ويتوقف حسابه</span></span><input type="checkbox" name="active" style="width:26px;height:26px" ${s.active ? 'checked' : ''}></label>` : ''}<button class="btn w">${s.id ? 'حفظ' : 'إضافة المحل'}</button></form>`;
   },
   async drivers() { return people('driver'); }, async customers() { return people('customer'); },
-  async more() { if (me?.role !== 'admin') return go(start()); return bar('المزيد', false) + `<div class="wrap stack"><button class="card row" data-a="ascust"><span class="t market">${I('eye')}</span><span class="sp"><h3>تصفح كزبون</h3><span class="mut">شوف التطبيق واطلب منه بدون ما تخرج من حسابك</span></span>${I('go')}</button>${[['customers', 'users', 'الزبائن'], ['areas', 'pin', 'الأحياء والمراكز'], ['about', 'info', 'عن التطبيق']].map(([h, i, t]) => `<button class="card row" data-go="${h}">${I(i)}<span class="sp">${t}</span>${I('go')}</button>`).join('')}<button class="card row" data-a="logout">${I('out')}<span class="sp">تسجيل الخروج</span></button></div>`; },
+  async more() { if (me?.role !== 'admin') return go(start()); me = await api('me'); return bar('المزيد', false) + `<div class="wrap stack"><button class="card row" data-a="ascust"><span class="t market">${I('eye')}</span><span class="sp"><h3>تصفح كزبون</h3><span class="mut">شوف التطبيق واطلب منه بدون ما تخرج من حسابك</span></span>${I('go')}</button><button class="card row" data-a="alerts">${I('bell')}<span class="sp"><h3>نبهني بكل طلب جديد</h3><span class="mut">حتى والتطبيق مغلق</span></span><span class="sw ${me.online ? 'on' : ''}"></span></button>${[['customers', 'users', 'الزبائن'], ['areas', 'pin', 'الأحياء والمراكز'], ['about', 'info', 'عن التطبيق']].map(([h, i, t]) => `<button class="card row" data-go="${h}">${I(i)}<span class="sp">${t}</span>${I('go')}</button>`).join('')}<button class="card row" data-a="logout">${I('out')}<span class="sp">تسجيل الخروج</span></button></div>`; },
   async areas() { if (me?.role !== 'admin') return go(start()); home = await api('home'); return bar('الأحياء والمراكز') + `<form class="wrap stack" data-f="areas"><label class="f">كل حي أو مركز في سطر<textarea class="in" name="areas" rows="12" required>${esc(home.areas.join('\n'))}</textarea></label><p class="mut">الزبون يختار منها عند الطلب، والسائق يقدّر أجره عليها.</p><button class="btn w">حفظ</button></form>`; },
 };
 async function people(role) {
@@ -166,7 +175,7 @@ const photo = img => `<label class="card row"><span class="t market" id="ph">${i
 function place(s) {
   if (s.category === 'carwash') return '<p class="mut">الخدمة عند المغسلة. اكتب الوقت اللي يناسبك مع الطلب.</p>';
   form.delivery ??= true; const d = form.delivery;
-  return `<div class="seg" id="seg"><button type="button" data-a="deliv" data-v="1" class="${d ? 'on' : ''}">سائق يوصلها لي</button><button type="button" data-a="deliv" data-v="" class="${d ? '' : 'on'}">أستلم بنفسي</button></div><div id="addr" class="stack" ${d ? '' : 'hidden'}>${areaSel(me.area)}${field('وصف البيت', 'address', me.address, `maxlength="300" placeholder="خلف جامع الحي، باب بني" ${d ? 'required' : ''}`)}<button type="button" class="btn sec w" data-a="gps">${I('pin')}<span>${form.lat ? 'تم تحديد موقعك' : 'حدد موقعي على الخريطة'}</span></button>${s.category === 'laundry' ? '<p class="mut">السائق يأخذ الملابس من عندك للمغسلة ويرجعها لك.</p>' : ''}<p class="mut">أجر التوصيل تتفق عليه مع السائق، والدفع نقدًا عند الاستلام.</p></div>`;
+  return `<div class="seg" id="seg"><button type="button" data-a="deliv" data-v="1" class="${d ? 'on' : ''}">سائق يوصلها لي</button><button type="button" data-a="deliv" data-v="" class="${d ? '' : 'on'}">أستلم بنفسي</button></div><div id="addr" class="stack" ${d ? '' : 'hidden'}>${areaSel(me.area)}${field('وصف البيت', 'address', me.address, `maxlength="300" placeholder="خلف جامع الحي، باب بني" ${d ? 'required' : ''}`)}<button type="button" class="btn sec w" data-a="gps">${I('pin')}<span>${form.lat ? 'تم تحديد موقعك' : 'حدد موقعي على الخريطة'}</span></button><p class="mut">حدد الموقع فقط إذا كنت الآن في مكان التوصيل.</p>${field('جوال المستلم', 'receiver', '', 'type="tel" inputmode="tel" dir="ltr" placeholder="05xxxxxxxx" autocomplete="off"', 'إذا الطلب لأهلك أو لشخص غيرك')}${s.category === 'laundry' ? '<p class="mut">السائق يأخذ الملابس من عندك للمغسلة ويرجعها لك.</p>' : ''}<p class="mut">أجر التوصيل تتفق عليه مع السائق، والدفع نقدًا عند الاستلام.</p></div>`;
 }
 const sum = s => s.products.reduce((a, p) => a + p.price * (cart.items[p.id] || 0), 0);
 const qty = p => { if (!p.available) return '<span class="tag">غير متوفر</span>'; if (route === 'shop' && !cur.shop?.open) return ''; const n = cart.shop == cur.shop?.id ? cart.items[p.id] || 0 : 0; return n ? `<span class="qty"><button type="button" class="ib" data-a="q" data-id="${p.id}" data-v="1" aria-label="زيادة">${I('plus')}</button><b class="num">${n}</b><button type="button" class="ib" data-a="q" data-id="${p.id}" data-v="-1" aria-label="إنقاص">${I('minus')}</button></span>` : `<button type="button" class="btn sec sm" data-a="q" data-id="${p.id}" data-v="1">إضافة</button>`; };
@@ -174,22 +183,27 @@ const floatCart = () => `<div class="float" id="float">${cart.shop == cur.shop?.
 const saveCart = () => store.set('cart', cart), clearCart = () => { cart = { shop: null, items: {} }; saveCart(); };
 
 function steps(o) {
-  const L = { new: 'أُرسل الطلب', quoted: 'المحل حدد السعر', waiting: 'وافق المحل، السائق يستلم الملابس', collected: 'الملابس في الطريق للمغسلة', preparing: 'قيد التجهيز', ready: 'جاهز', onway: 'السائق استلمه وفي الطريق', done: 'تم التسليم', rejected: 'اعتذر المحل', cancelled: 'أُلغي' };
-  const h = o.history, l = !o.delivery ? ['new', 'preparing', 'ready', 'done'] : o.category === 'laundry' ? ['new', 'waiting', 'collected', 'preparing', 'ready', 'onway', 'done'] : ['new', 'preparing', 'ready', 'onway', 'done'];
+  const L = { new: 'أُرسل الطلب', quoted: 'المحل حدد السعر', waiting: 'وافق المحل، السائق يستلم الملابس', collected: 'الملابس في الطريق للمغسلة', preparing: 'قيد التجهيز', ready: 'جاهز', onway: 'السائق استلمه وفي الطريق', delivered: o.delivery ? 'السائق سلّم الطلب' : 'المحل سلّم الطلب', done: 'الزبون يؤكد الاستلام', rejected: 'اعتذر المحل', cancelled: 'أُلغي' };
+  const h = o.history, l = !o.delivery ? ['new', 'preparing', 'ready', 'delivered', 'done'] : o.category === 'laundry' ? ['new', 'waiting', 'collected', 'preparing', 'ready', 'onway', 'delivered', 'done'] : ['new', 'preparing', 'ready', 'onway', 'delivered', 'done'];
   const rest = DONE.includes(o.status) ? [] : l.slice(o.status === 'quoted' ? 1 : l.indexOf(o.status) + 1);
-  return `<ul class="steps">${h.map((x, i) => `<li class="d ${i === h.length - 1 && !DONE.includes(o.status) ? 'c' : ''}">${L[x.s]}<time class="num">${time(x.t)}</time></li>`).join('')}${rest.map(x => `<li>${L[x]}</li>`).join('')}</ul>`;
+  return `<ul class="steps">${h.map((x, i) => `<li class="d ${i === h.length - 1 && !DONE.includes(o.status) ? 'c' : ''}">${x.s === 'done' ? { customer: 'الزبون أكد الاستلام', admin: 'أنهته الإدارة', auto: 'اكتمل تلقائيًا بعد 12 ساعة' }[x.by] || 'تم التسليم' : L[x.s]}<time class="num">${time(x.t)}</time></li>`).join('')}${rest.map(x => `<li>${L[x]}</li>`).join('')}</ul>`;
 }
 function nowCard(o) {
   const r = me.role, s = o.status, B = (v, t, c = '') => `<button class="btn ${c}" data-a="act" data-v="${v}">${t}</button>`;
   const C = (t, p = '', b = '') => `<div class="now"><h2>${t}</h2>${p ? `<p>${p}</p>` : ''}${b ? `<div class="btns">${b}</div>` : ''}</div>`;
   if (s === 'rejected' || s === 'cancelled') return C(ST[s][0], esc(o.reason)); if (s === 'done') return C('تم الطلب', 'بالعافية');
   const agreed = o.fee_status === 'agreed';
+  if (s === 'delivered') {
+    const who = o.delivery ? esc(o.driver_name) : esc(o.shop_name);
+    if (r === 'customer') return o.problem ? C('وصل بلاغك للإدارة', esc(o.reason), B('confirm', 'انحلت، استلمت طلبي')) : C('استلمت طلبك؟', `${who} يقول إنه سلّمك الطلب.`, B('confirm', 'نعم، استلمته') + '<button class="btn sec" data-a="problem">عندي مشكلة</button>');
+    return o.problem ? C('بلاغ من الزبون', esc(o.reason) + (r === 'admin' ? '' : '<br>الإدارة تتابع البلاغ.')) : C('بانتظار تأكيد الزبون', 'إذا ما رد خلال 12 ساعة يكتمل الطلب تلقائيًا.');
+  }
   if (r === 'customer') {
     if (o.fee_status === 'offered') return `<div class="now"><h2>${esc(o.driver_name)} جاهز يوصل طلبك</h2><p class="fee num">${o.fee} ريال</p><p>هذا أجر التوصيل. تقدر تتصل فيه وتتفاهم، ويعدّل السعر.</p><div class="btns">${B('fee_ok', 'موافق')}${B('fee_no', 'ما يناسبني', 'sec')}</div><div class="btns"><a class="btn sec sm" href="tel:${o.driver_phone}">${I('phone')}اتصل بالسائق</a></div></div>`;
     if (s === 'new') return C('بانتظار رد المحل', 'يوصلك تنبيه أول ما يقبل الطلب.', B('cancel', 'إلغاء الطلب', 'sec'));
     if (s === 'quoted') return `<div class="now"><h2>سعر طلبك من ${esc(o.shop_name)}</h2><p class="fee num">${o.total} ريال</p>${o.delivery ? '<p>من غير أجر التوصيل</p>' : ''}<div class="btns">${B('approve', 'موافق، ابدؤوا')}${B('cancel', 'إلغاء الطلب', 'sec')}</div></div>`;
     if (s === 'ready' && !o.delivery) return C('طلبك جاهز', `تفضل استلمه من ${esc(o.shop_name)}.`);
-    if (s === 'onway') return C('طلبك في الطريق', `جهّز ${sar(o.total + o.fee)} نقدًا.`);
+    if (s === 'onway') return C('طلبك في الطريق', `جهّز ${sar(o.total + o.fee)} نقدًا. اضغط الزر بعد ما يوصلك.`, B('confirm', 'استلمت الطلب'));
     return C(ST[s][0], o.delivery && !o.driver_name ? 'ندور لك سائق.' : '');
   }
   if (r === 'shop') {
@@ -227,19 +241,20 @@ const A = {
   sec: e => { document.querySelectorAll('.chips button').forEach(b => b.classList.toggle('on', b === e)); document.querySelectorAll('[data-s]').forEach(c => c.hidden = e.dataset.v !== '*' && c.dataset.s !== e.dataset.v); },
   deliv: e => { form.delivery = !!e.dataset.v; document.querySelectorAll('#seg button').forEach(b => b.classList.toggle('on', b === e)); $('#addr').hidden = !form.delivery; $('#addr [name=address]').required = form.delivery; },
   gps: e => { const t = e.querySelector('span'); t.textContent = 'نحدد موقعك…'; if (!navigator.geolocation) { t.textContent = 'الموقع غير متاح في هذا الجهاز'; return; } navigator.geolocation.getCurrentPosition(p => { form.lat = p.coords.latitude; form.lng = p.coords.longitude; t.textContent = 'تم تحديد موقعك'; }, () => { t.textContent = 'حدد موقعي على الخريطة'; fail(new Error('ما قدرنا نحدد موقعك، شغّل الموقع واسمح للتطبيق')); }, { enableHighAccuracy: true, timeout: 20000 }); },
-  ascust: async () => { store.set('as', 1); try { me = await api('me'); } catch (e) { store.set('as', null); throw e; } go('home'); },
-  asadmin: async () => { store.set('as', null); me = await api('me'); go('orders'); },
+  ascust: async () => { await setAs(1); go('home'); }, asback: async () => { await setAs(0); go(start()); },
   cartlogin: () => { cur.after = 'cart'; go('login'); },
   online: async () => { me = await api('online', { online: !me.online }); watch(); draw(true); }, open: async () => { me = await api('open', { open: !me.shop.open }); watch(); draw(true); },
   claim: e => feeSheet(e.dataset.id, 'claim'), refee: () => feeSheet(cur.order.id, 'refee', cur.order.fee),
   quote: () => sheet(`<form class="stack" data-f="quote"><h2>كم مبلغ الطلب؟</h2>${field('المبلغ بالريال', 'total', '', 'inputmode="decimal" required')}<p class="mut">من غير أجر التوصيل.</p><button class="btn w">إرسال للزبون</button><button type="button" class="btn sec w" data-a="shut">رجوع</button></form>`),
   reject: () => sheet(`<form class="stack" data-f="reject"><h2>سبب الاعتذار</h2>${field('يوصل للزبون', 'reason', '', 'maxlength="200" placeholder="الصنف غير متوفر"', 'اختياري')}<button class="btn bad w">إرسال الاعتذار</button><button type="button" class="btn sec w" data-a="shut">رجوع</button></form>`),
+  problem: () => sheet(`<form class="stack" data-f="problem"><h2>وش المشكلة؟</h2><label class="f">توصل للإدارة والمحل والسائق<textarea class="in" name="reason" required maxlength="300" placeholder="ما وصلني الطلب، أو ناقص صنف"></textarea></label><button class="btn w">إرسال البلاغ</button><button type="button" class="btn sec w" data-a="shut">رجوع</button></form>`),
   act: async e => {
-    const v = e.dataset.v, Q = { cancel: ['تلغي الطلب؟', 'ما تقدر ترجعه بعد الإلغاء.', 'إلغاء الطلب'], fee_no: ['ما ناسبك الأجر؟', 'يرجع الطلب لبقية السائقين.', 'دوروا سائق ثاني'], release: ['تعتذر عن المشوار؟', 'يرجع لبقية السائقين، وما يظهر لك مرة ثانية.', 'أعتذر'], admin_cancel: ['تلغي الطلب؟', 'يوصل تنبيه للزبون والمحل والسائق.', 'إلغاء الطلب'], unassign: ['تسحب الطلب من السائق؟', 'يرجع لبقية السائقين.', 'سحب'] }[v];
-    if (Q) ask(...Q, () => act(v), 1); else await act(v, v === 'fee_ok' ? { fee: cur.order.fee } : {});
+    const v = e.dataset.v, Q = { cancel: ['تلغي الطلب؟', 'ما تقدر ترجعه بعد الإلغاء.', 'إلغاء الطلب'], confirm: ['استلمت طلبك كامل؟', 'بعد التأكيد يكتمل الطلب وما تقدر ترسل بلاغًا عنه.', 'نعم، استلمته'], admin_done: ['تنهي الطلب كمكتمل؟', 'ينقفل البلاغ إن وُجد، ويوصل تنبيه للجميع.', 'إنهاء الطلب'], fee_no: ['ما ناسبك الأجر؟', 'يرجع الطلب لبقية السائقين.', 'دوروا سائق ثاني'], release: ['تعتذر عن المشوار؟', 'يرجع لبقية السائقين، وما يظهر لك مرة ثانية.', 'أعتذر'], admin_cancel: ['تلغي الطلب؟', 'يوصل تنبيه للزبون والمحل والسائق.', 'إلغاء الطلب'], unassign: ['تسحب الطلب من السائق؟', 'يرجع لبقية السائقين.', 'سحب'] }[v];
+    if (Q) ask(...Q, () => act(v), !['confirm', 'admin_done'].includes(v)); else await act(v, v === 'fee_ok' ? { fee: cur.order.fee } : {});
   },
   pw: () => sheet(`<form class="stack" data-f="pw"><h2>تغيير كلمة المرور</h2>${field('الحالية', 'old', '', 'type="password" dir="ltr" required')}${field('الجديدة', 'password', '', 'type="password" dir="ltr" minlength="6" required', '6 خانات أو أكثر')}<button class="btn w">حفظ</button><button type="button" class="btn sec w" data-a="shut">رجوع</button></form>`),
   delme: () => ask('تحذف حسابك؟', 'يُحذف اسمك وجوالك وعنوانك نهائيًا.', 'حذف الحساب', async () => { await api('me', null, 'DELETE'); signOut(); toast('انحذف حسابك'); }, 1),
+  alerts: async () => { me = await api('online', { online: !me.online }); watch(); draw(true); if (me.online && window.Native) Native.battery(); },
   battery: () => Native.battery(),
   prod: e => { const p = cur.products.find(x => x.id == e.dataset.id) || {}; form.image = null; const secs = [...new Set(cur.products.map(x => x.section).filter(Boolean))]; sheet(`<form class="stack" data-f="prod" data-id="${p.id || ''}"><h2>${p.id ? 'تعديل الصنف' : 'صنف جديد'}</h2>${field('الاسم', 'name', p.name, 'required maxlength="80"')}${field('السعر بالريال', 'price', p.price, 'inputmode="decimal" required')}${field('القسم', 'section', p.section, 'maxlength="40" list="secs" placeholder="مشروبات"', 'اختياري')}<datalist id="secs">${secs.map(x => `<option value="${esc(x)}">`).join('')}</datalist>${photo(p.image_id)}<button class="btn w">حفظ</button><div class="btns">${p.id ? `<button type="button" class="btn bad" data-a="pdel" data-id="${p.id}">حذف</button>` : ''}<button type="button" class="btn sec" data-a="shut">رجوع</button></div></form>`); },
   ptog: async e => { await api(`products/${e.dataset.id}?shop=${cur.sid}`, { toggle: 1 }); draw(true); },
@@ -249,10 +264,10 @@ const A = {
   block: async e => { await api('users/' + e.dataset.id, { active: !!e.dataset.v }); shut(); draw(true); },
 };
 const F = {
-  login: async b => { signIn(await api('login', b)); const a = me.role === 'customer' && cur.after; cur.after = null; go(a || start()); }, register: async b => { signIn(await api('register', b)); const a = cur.after; cur.after = null; go(a || 'home'); },
-  order: async (b, f) => { const w = !!f.dataset.w, r = await api('orders', { shop: cur.shop.id, written: w, items: w ? [] : Object.entries(cart.items).map(([id, qty]) => ({ id: +id, qty })), note: b.note, delivery: cur.shop.category !== 'carwash' && form.delivery, area: b.area, address: b.address, lat: form.lat, lng: form.lng }); if (!w) clearCart(); if (form.delivery && b.area) Object.assign(me, { area: b.area, address: b.address }); watch(); history.replaceState(null, '', '#orders'); go('order/' + r.id); },
+  login: async b => { signIn(await api('login', b)); const a = me.role === 'customer' && cur.after; cur.after = null; go(a || (me.role === 'driver' ? 'choose' : start())); }, register: async b => { signIn(await api('register', b)); const a = cur.after; cur.after = null; go(a || 'home'); },
+  order: async (b, f) => { const w = !!f.dataset.w, r = await api('orders', { shop: cur.shop.id, written: w, items: w ? [] : Object.entries(cart.items).map(([id, qty]) => ({ id: +id, qty })), note: b.note, delivery: cur.shop.category !== 'carwash' && form.delivery, area: b.area, address: b.address, receiver: b.receiver, lat: form.lat, lng: form.lng }); if (!w) clearCart(); if (form.delivery && b.area) Object.assign(me, { area: b.area, address: b.address }); watch(); history.replaceState(null, '', '#orders'); go('order/' + r.id); },
   me: async b => { me = await api('me', b); toast('انحفظت بياناتك'); }, pw: async b => { await api('me', b); shut(); toast('تغيرت كلمة المرور'); },
-  fee: async (b, f) => { await api(`orders/${f.dataset.id}/${f.dataset.act}`, b); shut(); watch(); go('order/' + f.dataset.id); }, quote: b => act('accept', b), reject: b => act('reject', b),
+  fee: async (b, f) => { await api(`orders/${f.dataset.id}/${f.dataset.act}`, b); shut(); watch(); go('order/' + f.dataset.id); }, quote: b => act('accept', b), reject: b => act('reject', b), problem: async b => { await act('problem', b); toast('وصل بلاغك للإدارة'); },
   prod: async (b, f) => { await api('products' + (f.dataset.id ? '/' + f.dataset.id : ''), { ...b, shop: cur.sid, image: form.image }); shut(); draw(true); },
   shop: async (b, f) => { await api('shops' + (f.dataset.id ? '/' + f.dataset.id : ''), { ...b, image: form.image, active: f.dataset.id ? !!b.active : true }); toast(f.dataset.id ? 'انحفظ التعديل' : 'انضاف المحل'); go('shops'); },
   driver: async b => { await api('drivers', b); shut(); toast('انضاف السائق'); draw(true); }, resetpw: async (b, f) => { await api('users/' + f.dataset.id, b); shut(); toast('تغيرت كلمة المرور'); },
@@ -278,7 +293,7 @@ async function draw(quiet) {
   const [r, a] = (location.hash.slice(1) || start()).split('/'), n = ++seq; const page = Object.hasOwn(V, r) ? r : start();
   if (!quiet) { form = {}; shut(); } route = page; nav();
   if (!quiet && page !== cur.page) app.innerHTML = '<p class="load">لحظة…</p>';
-  try { const h = await V[page](a); if (n !== seq || h == null) return; app.innerHTML = h; cur.page = page; if (!quiet) scrollTo(0, 0); nav(); }
+  try { const h = await V[page](a); if (n !== seq || h == null) return; const f = quiet && $('[data-find]')?.value, foc = f && document.activeElement?.matches('[data-find]'); app.innerHTML = h; if (f && $('[data-find]')) { const i = $('[data-find]'); i.value = f; i.dispatchEvent(new Event('input', { bubbles: true })); if (foc) i.focus(); } cur.page = page; if (!quiet) scrollTo(0, 0); nav(); }
   catch (e) { if (n !== seq) return; if (quiet && e.code === 404) { fail(e); return go(start()); } if (quiet) return; app.innerHTML = bar('', page !== start()) + empty('info', esc(e.message), '', '<button class="btn" data-a="retry">حاول مرة ثانية</button>'); }
 }
 A.retry = () => draw();
@@ -293,4 +308,4 @@ async function poll() {
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
 addEventListener('hashchange', () => draw());
-(async () => { if (token) { for (;;) { try { me = await api('me'); break; } catch (e) { if (!token) break; app.innerHTML = empty('info', esc(e.message), 'نحاول مرة ثانية تلقائيًا'); await new Promise(r => setTimeout(r, 4000)); } } watch(); } await draw(); poll(); })();
+(async () => { if (token) { for (;;) { try { me = await api('me'); break; } catch (e) { if (!token) break; app.innerHTML = empty('info', esc(e.message), 'نحاول مرة ثانية تلقائيًا'); await new Promise(r => setTimeout(r, 4000)); } } watch(); } if (!location.hash && me && (me.as || me.role) === 'driver') history.replaceState(null, '', '#choose'); await draw(); poll(); })();

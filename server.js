@@ -25,6 +25,8 @@ create table if not exists orders(id serial primary key, customer_id int not nul
   status text not null default 'new', delivery bool not null, items jsonb not null default '[]', note text default '', total numeric(9,2),
   area text default '', address text default '', lat float8, lng float8, fee numeric(7,2), fee_status text, declined int[] default '{}', reason text default '',
   history jsonb not null default '[]', created timestamptz default now(), updated timestamptz default now());
+alter table orders add column if not exists problem bool not null default false;
+alter table orders add column if not exists receiver text not null default '';
 create index if not exists orders_c on orders(customer_id); create index if not exists orders_s on orders(shop_id);
 create index if not exists orders_d on orders(driver_id); create index if not exists orders_st on orders(status);
 create index if not exists products_s on products(shop_id);
@@ -64,6 +66,16 @@ const notify = (uid, title, body, order) => {
   lastEv = Math.max(lastEv + 1, Date.now());
   const a = events.get(uid) || []; a.push({ id: lastEv, title, body, order }); if (a.length > 30) a.shift(); events.set(uid, a);
 };
+// تنبيه المسؤول
+let admins = null;
+const tellAdmin = async (title, body, order) => { admins ||= (await q(`select id from users where role='admin' and active`)).map(a => a.id); for (const id of admins) notify(id, title, body, order); };
+// الطلب المسلَّم الذي لم يؤكده الزبون ولم يبلّغ عنه يكتمل بعد 12 ساعة
+let swept = 0;
+const sweep = async () => {
+  if (Date.now() - swept < 6e5) return; swept = Date.now();
+  const r = await q(`update orders set status='done', updated=now(), history=history||$1::jsonb where status='delivered' and not problem and updated < now()-interval '12 hours' returning id`, [JSON.stringify([{ s: 'done', by: 'auto', t: new Date().toISOString() }])]);
+  if (r.length) touch();
+};
 const dropSessions = async uid => { await q('delete from sessions where user_id=$1', [uid]); sess.clear(); };
 
 const hits = new Map();
@@ -84,10 +96,10 @@ async function me(id) {
   if (u.role === 'shop') u.shop = await one('select * from shops where owner_id=$1', [id]);
   return u;
 }
-// المسؤول يقدر يتصفح ويطلب كزبون من نفس حسابه
+// المسؤول والسائق وصاحب المحل يقدرون يطلبون كزبائن من نفس الحساب
 async function auth(req) {
   const u = await session(req);
-  return u && u.role === 'admin' && req.headers['x-as'] === 'customer' ? { ...u, role: 'customer', admin: true } : u;
+  return u && u.role !== 'customer' && req.headers['x-as'] === 'customer' ? { ...u, role: 'customer', as: u.role } : u;
 }
 async function session(req) {
   const t = (req.headers.authorization || '').replace(/^Bearer /, '');
@@ -105,22 +117,22 @@ const OSEL = `select o.*, s.name shop_name, s.category, s.area shop_area, s.maps
   from orders o join shops s on s.id=o.shop_id join users su on su.id=s.owner_id join users c on c.id=o.customer_id left join users d on d.id=o.driver_id `;
 function view(o, u) {
   const r = { ...o }; delete r.declined; delete r.owner_id;
-  if (u.role === 'driver' && o.driver_id !== u.id) for (const k of ['customer_name', 'customer_phone', 'address', 'lat', 'lng', 'driver_name', 'driver_phone', 'history', 'fee', 'fee_status']) delete r[k];
-  if (u.role === 'shop') for (const k of ['lat', 'lng', 'address']) delete r[k];
+  if (u.role === 'driver' && o.driver_id !== u.id) for (const k of ['customer_name', 'customer_phone', 'receiver', 'address', 'lat', 'lng', 'driver_name', 'driver_phone', 'history', 'fee', 'fee_status']) delete r[k];
+  if (u.role === 'shop') for (const k of ['lat', 'lng', 'address', 'receiver']) delete r[k];
   return r;
 }
 const canSee = (o, u) => u.role === 'admin' || (u.role === 'customer' && o.customer_id === u.id) || (u.role === 'shop' && o.shop_id === u.shop_id) ||
   (u.role === 'driver' && (o.driver_id === u.id || inPool(o, u)));
-const inPool = (o, u) => o.delivery && !o.driver_id && POOL.includes(o.status) && !o.declined.includes(u.id);
+const inPool = (o, u) => o.delivery && !o.driver_id && POOL.includes(o.status) && !o.declined.includes(u.id) && o.customer_id !== u.id;
 
 async function toDrivers(o) {
-  for (const d of await q(`select id from users where role='driver' and active and online and not (id = any($1))`, [o.declined || []]))
+  for (const d of await q(`select id from users where role='driver' and active and online and id<>$2 and not (id = any($1))`, [o.declined || [], o.customer_id]))
     notify(d.id, 'مشوار جديد', `من ${o.shop_name} إلى ${o.area || 'الزبون'}`, o.id);
 }
 // تغيير الحالة بشرط أن الطلب ما تغيّر من شخص ثاني في نفس اللحظة
-async function move(o, set, cond = 'true', extra = []) {
+async function move(o, set, cond = 'true', extra = [], by) {
   const keys = Object.keys(set), vals = Object.values(set);
-  const log = set.status && set.status !== o.status ? JSON.stringify([{ s: set.status, t: new Date().toISOString() }]) : '[]';
+  const log = set.status && set.status !== o.status ? JSON.stringify([{ s: set.status, by, t: new Date().toISOString() }]) : '[]';
   const n = keys.length;
   const row = await one(`update orders set ${keys.map((k, i) => `${k}=$${i + 1}`).join(',')}, updated=now(), history=history||$${n + 1}::jsonb
     where id=$${n + 2} and status=$${n + 3} and ${cond.replace(/\?/g, () => '$' + (n + 4))} returning id`, [...vals, log, o.id, o.status, ...extra]);
@@ -148,6 +160,19 @@ const ACTIONS = {
     notify(o.driver_id, 'ما ناسب الزبون الأجر', `رجع الطلب رقم ${o.id} لبقية السائقين`, o.id);
     o.declined.push(o.driver_id); await toDrivers(o);
   }],
+  confirm: ['customer', async o => {
+    if (!['onway', 'delivered'].includes(o.status)) bad('الطلب ما تسلّم بعد');
+    await move(o, { status: 'done', problem: false }, 'true', [], 'customer');
+    for (const id of [o.driver_id, o.owner_id]) notify(id, 'أكد الزبون الاستلام', `الطلب رقم ${o.id} اكتمل`, o.id);
+    if (o.problem) await tellAdmin('انحلت المشكلة', `الزبون أكد استلام الطلب رقم ${o.id}`, o.id);
+  }],
+  problem: ['customer', async (o, u, b) => {
+    if (o.status !== 'delivered') bad('ما يمكن البلاغ في هذه المرحلة');
+    const reason = txt(b.reason, 300, 'المشكلة', true);
+    await move(o, { problem: true, reason });
+    await tellAdmin('مشكلة في طلب', `الطلب رقم ${o.id}، ${o.customer_name}: ${reason}`, o.id);
+    notify(o.driver_id, 'الزبون بلّغ عن مشكلة', `الطلب رقم ${o.id}: ${reason}`, o.id); notify(o.owner_id, 'الزبون بلّغ عن مشكلة', `الطلب رقم ${o.id}: ${reason}`, o.id);
+  }],
   // المحل
   accept: ['shop', async (o, u, b) => {
     if (o.status !== 'new') bad('الطلب مقبول من قبل');
@@ -159,7 +184,7 @@ const ACTIONS = {
   reject: ['shop', async (o, u, b) => {
     if (!['new', 'quoted'].includes(o.status)) bad('ما ينرفض الطلب بعد قبوله، تواصل مع الإدارة');
     const reason = txt(b.reason, 200, 'السبب') || 'اعتذر المحل';
-    await move(o, { status: 'rejected', reason }); notify(o.customer_id, 'اعتذر المحل عن الطلب', `${o.shop_name}: ${reason}`, o.id);
+    await move(o, { status: 'rejected', reason }); notify(o.customer_id, 'اعتذر المحل عن الطلب', `${o.shop_name}: ${reason}`, o.id); await tellAdmin('محل اعتذر عن طلب', `${o.shop_name}، الطلب رقم ${o.id}: ${reason}`, o.id);
   }],
   received: ['shop', async o => {
     if (o.status !== 'collected') bad('الملابس ما وصلت بعد');
@@ -172,7 +197,7 @@ const ACTIONS = {
   }],
   handover: ['shop', async o => {
     if (o.delivery || o.status !== 'ready') bad('ما يمكن تسليمه الآن');
-    await move(o, { status: 'done' }); notify(o.customer_id, 'تم التسليم', `شكرًا لطلبك من ${o.shop_name}`, o.id);
+    await move(o, { status: 'delivered' }); notify(o.customer_id, 'أكّد استلام طلبك', `${o.shop_name} يقول إنه سلّمك الطلب`, o.id);
   }],
   // السائق
   claim: ['driver', async (o, u, b) => {
@@ -203,12 +228,16 @@ const ACTIONS = {
   }],
   deliver: ['driver', async (o, u) => {
     if (o.driver_id !== u.id || o.status !== 'onway') bad('ما يمكن الآن');
-    await move(o, { status: 'done' }); notify(o.customer_id, 'وصل طلبك', 'بالعافية عليك', o.id); notify(o.owner_id, 'تم التوصيل', `الطلب رقم ${o.id}`, o.id);
+    await move(o, { status: 'delivered' }); notify(o.customer_id, 'أكّد استلام طلبك', `${u.name} يقول إنه سلّمك الطلب`, o.id);
   }],
   // الإدارة
   admin_cancel: ['admin', async o => {
     if (DONE.includes(o.status)) bad('الطلب منتهي');
     await move(o, { status: 'cancelled', reason: 'ألغته الإدارة' }); for (const id of [o.customer_id, o.owner_id, o.driver_id]) notify(id, 'ألغت الإدارة الطلب', `الطلب رقم ${o.id}`, o.id);
+  }],
+  admin_done: ['admin', async o => {
+    if (o.status !== 'delivered') bad('ما يمكن إنهاء الطلب قبل تسليمه');
+    await move(o, { status: 'done', problem: false }, 'true', [], 'admin'); for (const id of [o.customer_id, o.owner_id, o.driver_id]) notify(id, 'أنهت الإدارة الطلب', `الطلب رقم ${o.id}`, o.id);
   }],
   unassign: ['admin', async o => {
     if (!o.driver_id || !POOL.includes(o.status)) bad('ما يمكن سحب السائق في هذه المرحلة');
@@ -269,12 +298,13 @@ async function api(req, url, b) {
   }
 
   need(u);
-  const mine = async () => { const x = await me(u.id); if (u.admin) { x.role = 'customer'; x.admin = true; } return x; };
+  const mine = async () => { const x = await me(u.id); if (u.as) { x.role = 'customer'; x.as = u.as; delete x.shop; } return x; };
   if (k === 'GET notify') {
     const since = Number(url.searchParams.get('since') || 0);
-    if (!busy.has(u.id)) busy.set(u.id, ['customer', 'admin'].includes(u.role) ? !!(await one(`select 1 from orders where customer_id=$1 and not status = any($2) limit 1`, [u.id, DONE]))
-      : u.role === 'driver' ? !!(await one(`select 1 from users where id=$1 and (online or exists(select 1 from orders where driver_id=$1 and not status = any($2)))`, [u.id, DONE]))
-      : u.role === 'shop' ? !!(await one(`select 1 from shops where owner_id=$1 and (open or exists(select 1 from orders where shop_id=shops.id and not status = any($2)))`, [u.id, DONE])) : false);
+    if (!busy.has(u.id)) busy.set(u.id, !!(await one(`select 1 where exists(select 1 from orders where customer_id=$1 and not status = any($2)) or ` + ({
+      driver: `exists(select 1 from users where id=$1 and online) or exists(select 1 from orders where driver_id=$1 and not status = any($2))`,
+      shop: `exists(select 1 from shops where owner_id=$1 and (open or exists(select 1 from orders where shop_id=shops.id and not status = any($2))))`,
+      admin: `exists(select 1 from users where id=$1 and online) or exists(select 1 from orders where not status = any($2))` }[u.as || u.role] || 'false'), [u.id, DONE])));
     return { rev, last: lastEv, active: busy.get(u.id), events: since ? (events.get(u.id) || []).filter(e => e.id > since) : [] };
   }
   if (k === 'GET me') return mine();
@@ -286,11 +316,11 @@ async function api(req, url, b) {
     sess.clear(); return mine();
   }
   if (k === 'DELETE me') {
-    need(u, 'customer'); if (u.admin) bad('ما يمكن حذف حساب الإدارة'); if (await one('select 1 from orders where customer_id=$1 and not status = any($2)', [u.id, DONE])) bad('عندك طلب جاري، احذف الحساب بعد ما ينتهي');
-    await dropSessions(u.id); await q(`update orders set address='',lat=null,lng=null,note='' where customer_id=$1`, [u.id]);
+    need(u, 'customer'); if (u.as) bad('حذف هذا الحساب يكون عن طريق الإدارة'); if (await one('select 1 from orders where customer_id=$1 and not status = any($2)', [u.id, DONE])) bad('عندك طلب جاري، احذف الحساب بعد ما ينتهي');
+    await dropSessions(u.id); await q(`update orders set address='',receiver='',lat=null,lng=null,note='' where customer_id=$1`, [u.id]);
     await q(`update users set name='حساب محذوف',phone=$1,pass=$2,area='',address='',active=false where id=$3`, ['x' + u.id, dummy, u.id]); return {};
   }
-  if (k === 'POST online') { need(u, 'driver'); await q('update users set online=$1 where id=$2', [!!b.online, u.id]); touch(); return me(u.id); }
+  if (k === 'POST online') { need(u, 'driver', 'admin'); await q('update users set online=$1 where id=$2', [!!b.online, u.id]); touch(); return me(u.id); }
   if (k === 'POST open') { need(u, 'shop'); await q('update shops set open=$1 where owner_id=$2', [!!b.open, u.id]); touch(); return me(u.id); }
 
   if (k === 'POST orders' && !p[1]) {
@@ -312,17 +342,19 @@ async function api(req, url, b) {
     const priced = items.length && !written;
     const delivery = s.category !== 'carwash' && !!b.delivery;
     const area = txt(b.area, 60, 'الحي', delivery), address = txt(b.address, 300, 'وصف البيت', delivery);
+    const receiver = delivery && String(b.receiver || '').trim() ? phoneOf(b.receiver) : '';
     const num = (v, m) => typeof v === 'number' && Math.abs(v) <= m ? v : null, lat = delivery ? num(b.lat, 90) : null, lng = delivery ? num(b.lng, 180) : null;
-    const o = await one(`insert into orders(customer_id,shop_id,delivery,items,note,total,area,address,lat,lng,history) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning id`,
-      [u.id, s.id, delivery, JSON.stringify(items), note, priced ? Math.round(total * 100) / 100 : null, delivery ? area : '', delivery ? address : '', lat, lng, JSON.stringify([{ s: 'new', t: new Date().toISOString() }])]);
+    const o = await one(`insert into orders(customer_id,shop_id,delivery,items,note,total,area,address,lat,lng,history,receiver) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) returning id`,
+      [u.id, s.id, delivery, JSON.stringify(items), note, priced ? Math.round(total * 100) / 100 : null, delivery ? area : '', delivery ? address : '', lat, lng, JSON.stringify([{ s: 'new', t: new Date().toISOString() }]), receiver]);
     if (delivery) await q('update users set area=$1,address=$2 where id=$3', [area, address, u.id]);
-    touch(); notify(s.owner_id, 'طلب جديد', `الطلب رقم ${o.id} من ${u.name}`, o.id); return o;
+    touch(); notify(s.owner_id, 'طلب جديد', `الطلب رقم ${o.id} من ${u.name}`, o.id); await tellAdmin('طلب جديد في التطبيق', `الطلب رقم ${o.id}: ${u.name} من ${s.name}`, o.id); return o;
   }
   if (k === 'GET orders' && !p[1]) {
+    await sweep();
     let w, a;
     if (u.role === 'customer') [w, a] = ['o.customer_id=$1', [u.id]]; else if (u.role === 'shop') [w, a] = ['o.shop_id=$1', [u.shop_id]];
-    else if (u.role === 'driver') [w, a] = [`(o.driver_id=$1 or (o.delivery and o.driver_id is null and o.status = any('{${POOL}}') and not $1 = any(o.declined)))`, [u.id]]; else [w, a] = ['true', []];
-    return (await q(OSEL + `where ${w} order by o.id desc limit 150`, a)).map(o => view(o, u));
+    else if (u.role === 'driver') [w, a] = [`(o.driver_id=$1 or (o.delivery and o.driver_id is null and o.status = any('{${POOL}}') and not $1 = any(o.declined) and o.customer_id<>$1))`, [u.id]]; else [w, a] = ['true', []];
+    return (await q(OSEL + `where ${w} order by o.id desc limit ${u.role === 'admin' ? 500 : 150}`, a)).map(o => view(o, u));
   }
   if (p[0] === 'orders' && p[1]) {
     const get = async () => { const o = await one(OSEL + 'where o.id=$1', [int(p[1])]); return o; };
@@ -348,7 +380,7 @@ async function api(req, url, b) {
   // الإدارة
   need(u, 'admin');
   if (k === 'GET stats') return one(`select (select count(*)::int from orders where (created at time zone 'Asia/Riyadh')::date=(now() at time zone 'Asia/Riyadh')::date) today,
-    (select count(*)::int from orders where not status = any($1)) running, (select count(*)::int from shops where active) shops,
+    (select count(*)::int from orders where not status = any($1)) running, (select count(*)::int from orders where problem) problems, (select count(*)::int from shops where active) shops,
     (select count(*)::int from users where role='driver' and active) drivers, (select count(*)::int from users where role='driver' and active and online) online, (select count(*)::int from users where role='customer' and active) customers`, [DONE]);
   if (k === 'GET shops') return q('select s.*,u.phone,u.name person from shops s join users u on u.id=s.owner_id order by s.id desc');
   if (k === 'POST shops') {
@@ -366,7 +398,7 @@ async function api(req, url, b) {
     const r = await tx(async c => { const uid = await staff(c, 'shop', b); return (await c.query('insert into shops(name,category,area,maps_url,about,hours,mode,image_id,owner_id) values($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id', [...v, img, uid])).rows[0]; });
     touch(); return r;
   }
-  if (k === 'GET users') return q(`select u.id,u.role,u.name,u.phone,u.area,u.active,u.online,(select count(*)::int from orders o where (o.customer_id=u.id or o.driver_id=u.id) and o.status='done') done
+  if (k === 'GET users') return q(`select u.id,u.role,u.name,u.phone,u.area,u.active,u.online,(select count(*)::int from orders o where (case when u.role='driver' then o.driver_id else o.customer_id end)=u.id and o.status='done') done
     from users u where role=$1 and phone not like 'x%' order by id desc limit 500`, [url.searchParams.get('role') === 'driver' ? 'driver' : 'customer']);
   if (k === 'POST drivers') { const id = await tx(c => staff(c, 'driver', b)); return { id }; }
   if (k === 'POST users') {
