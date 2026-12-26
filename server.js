@@ -84,7 +84,12 @@ async function me(id) {
   if (u.role === 'shop') u.shop = await one('select * from shops where owner_id=$1', [id]);
   return u;
 }
+// المسؤول يقدر يتصفح ويطلب كزبون من نفس حسابه
 async function auth(req) {
+  const u = await session(req);
+  return u && u.role === 'admin' && req.headers['x-as'] === 'customer' ? { ...u, role: 'customer', admin: true } : u;
+}
+async function session(req) {
   const t = (req.headers.authorization || '').replace(/^Bearer /, '');
   if (!t) return null;
   const h = sha(t);
@@ -264,23 +269,24 @@ async function api(req, url, b) {
   }
 
   need(u);
+  const mine = async () => { const x = await me(u.id); if (u.admin) { x.role = 'customer'; x.admin = true; } return x; };
   if (k === 'GET notify') {
     const since = Number(url.searchParams.get('since') || 0);
-    if (!busy.has(u.id)) busy.set(u.id, u.role === 'customer' ? !!(await one(`select 1 from orders where customer_id=$1 and not status = any($2) limit 1`, [u.id, DONE]))
+    if (!busy.has(u.id)) busy.set(u.id, ['customer', 'admin'].includes(u.role) ? !!(await one(`select 1 from orders where customer_id=$1 and not status = any($2) limit 1`, [u.id, DONE]))
       : u.role === 'driver' ? !!(await one(`select 1 from users where id=$1 and (online or exists(select 1 from orders where driver_id=$1 and not status = any($2)))`, [u.id, DONE]))
       : u.role === 'shop' ? !!(await one(`select 1 from shops where owner_id=$1 and (open or exists(select 1 from orders where shop_id=shops.id and not status = any($2)))`, [u.id, DONE])) : false);
     return { rev, last: lastEv, active: busy.get(u.id), events: since ? (events.get(u.id) || []).filter(e => e.id > since) : [] };
   }
-  if (k === 'GET me') return me(u.id);
+  if (k === 'GET me') return mine();
   if (k === 'POST logout') { await q('delete from sessions where hash=$1', [u.hash]); sess.delete(u.hash); return {}; }
   if (k === 'POST me') {
     if (b.password) { limit('w' + u.id, 8, 10); const x = await one('select pass from users where id=$1', [u.id]); if (!await checkPass(latin(b.old), x.pass)) bad('كلمة المرور الحالية غير صحيحة');
       await q('update users set pass=$1 where id=$2', [await hashPass(passOf(b.password)), u.id]); await q('delete from sessions where user_id=$1 and hash<>$2', [u.id, u.hash]); }
     else await q('update users set name=$1,area=$2,address=$3 where id=$4', [txt(b.name, 60, 'اسمك', true), txt(b.area, 60), txt(b.address, 300), u.id]);
-    sess.clear(); return me(u.id);
+    sess.clear(); return mine();
   }
   if (k === 'DELETE me') {
-    need(u, 'customer'); if (await one('select 1 from orders where customer_id=$1 and not status = any($2)', [u.id, DONE])) bad('عندك طلب جاري، احذف الحساب بعد ما ينتهي');
+    need(u, 'customer'); if (u.admin) bad('ما يمكن حذف حساب الإدارة'); if (await one('select 1 from orders where customer_id=$1 and not status = any($2)', [u.id, DONE])) bad('عندك طلب جاري، احذف الحساب بعد ما ينتهي');
     await dropSessions(u.id); await q(`update orders set address='',lat=null,lng=null,note='' where customer_id=$1`, [u.id]);
     await q(`update users set name='حساب محذوف',phone=$1,pass=$2,area='',address='',active=false where id=$3`, ['x' + u.id, dummy, u.id]); return {};
   }

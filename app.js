@@ -11,7 +11,7 @@ let token = store.get('token'), me = null, home = null, cart = store.get('cart')
 
 async function api(p, b, m) {
   let r, j;
-  try { r = await fetch('/api/' + p, { method: m || (b ? 'POST' : 'GET'), headers: { 'Content-Type': 'application/json', ...(token && { Authorization: 'Bearer ' + token }) }, body: b ? JSON.stringify(b) : undefined }); j = await r.json(); }
+  try { r = await fetch('/api/' + p, { method: m || (b ? 'POST' : 'GET'), headers: { 'Content-Type': 'application/json', ...(token && { Authorization: 'Bearer ' + token }), ...(store.get('as') && { 'X-As': 'customer' }) }, body: b ? JSON.stringify(b) : undefined }); j = await r.json(); }
   catch { throw new Error('ما قدرنا نوصل للسيرفر، تأكد من الإنترنت'); }
   if (r.status === 401 && token) { signOut(); }
   if (!r.ok) throw Object.assign(new Error(j.error || 'حصل خطأ'), { code: r.status });
@@ -25,8 +25,8 @@ function toast(t, body, order, err) {
 const fail = e => toast(e.message, '', 0, 1);
 const go = h => { if (location.hash === '#' + h) draw(); else location.hash = h; };
 const watch = () => { try { if (window.Native && token) Native.watch(token); } catch {} };
-function signIn(r) { token = r.token; store.set('token', token); me = r.user; last = 0; watch(); }
-function signOut() { token = null; me = null; store.set('token', null); try { window.Native && Native.stop(); } catch {} go('login'); }
+function signIn(r) { store.set('as', null); token = r.token; store.set('token', token); me = r.user; last = 0; watch(); }
+function signOut() { store.set('as', null); token = null; me = null; store.set('token', null); try { window.Native && Native.stop(); } catch {} go('login'); }
 
 // ---- النافذة السفلية
 const sheet = h => { $('#sheet').innerHTML = `<div role="dialog" aria-modal="true" class="stack">${h}</div>`; $('#sheet').hidden = false; };
@@ -42,7 +42,7 @@ const NAV = { guest: [['home', 'home', 'الرئيسية'], ['cart', 'cart', 'ا
 const cartN = () => Object.values(cart.items).reduce((a, b) => a + b, 0);
 function nav() {
   $('#nav').hidden = false;
-  $('#nav').innerHTML = NAV[me ? me.role : 'guest'].map(([h, i, t]) => `<button data-go="${h}" class="${route === h ? 'on' : ''}" ${route === h ? 'aria-current="page"' : ''}>${I(i)}${t}${h === 'cart' && cartN() ? `<i>${cartN()}</i>` : ''}</button>`).join('');
+  $('#nav').innerHTML = NAV[me ? me.role : 'guest'].map(([h, i, t]) => `<button data-go="${h}" class="${route === h ? 'on' : ''}" ${route === h ? 'aria-current="page"' : ''}>${I(i)}${t}${h === 'cart' && cartN() ? `<i>${cartN()}</i>` : ''}</button>`).join('') + (me?.admin ? `<button data-a="asadmin">${I('gear')}الإدارة</button>` : '');
 }
 const bar = (t, back = true, extra = '') => `<header class="bar">${back ? `<button class="ib" data-a="back" aria-label="رجوع">${I('back')}</button>` : ''}<h1>${t}</h1>${extra}</header>`;
 const empty = (i, t, p, b = '') => `<div class="empty">${I(i)}<h2>${t}</h2><p>${p}</p>${b}</div>`;
@@ -131,7 +131,7 @@ const V = {
     ${me.role === 'customer' ? `<form class="card stack" data-f="me">${field('الاسم', 'name', me.name, 'required maxlength="60"')}${areaSel(me.area)}${field('وصف البيت', 'address', me.address, 'maxlength="300"')}<button class="btn sec w">حفظ</button></form>` : ''}
     ${me.role === 'shop' ? '<p class="mut">لتعديل اسم المحل أو جواله أو صورته، تواصل مع الإدارة.</p>' : ''}
     <button class="card row" data-a="pw">${I('gear')}<span class="sp">تغيير كلمة المرور</span>${I('go')}</button><button class="card row" data-go="about">${I('info')}<span class="sp">عن التطبيق</span>${I('go')}</button><button class="card row" data-a="logout">${I('out')}<span class="sp">تسجيل الخروج</span></button>
-    ${me.role === 'customer' ? '<button class="card row" style="color:var(--bad)" data-a="delme">' + I('trash') + '<span class="sp">حذف حسابي</span></button>' : ''}</div>`;
+    ${me.role === 'customer' && !me.admin ? '<button class="card row" style="color:var(--bad)" data-a="delme">' + I('trash') + '<span class="sp">حذف حسابي</span></button>' : ''}</div>`;
   },
   async about() { return bar('عن التطبيق') + `<div class="wrap stack"><div class="card" style="text-align:center;padding:28px 16px"><img src="/icon.png" width="88" height="88" alt="" style="border-radius:22px"><h1 style="margin-top:10px">مشاوير الليث</h1><p class="mut">يجمع محلات محافظة الليث وسائقيها في مكان واحد</p></div><div class="card"><div class="line"><span class="sp mut">إعداد</span><b>محمد فايز المهداوي</b></div><div class="line"><span class="sp mut">للتواصل</span><a href="mailto:binfaiz@gmail.com">binfaiz@gmail.com</a></div><div class="line"><span class="sp mut">الإصدار</span><span class="num">1.0</span></div></div></div>`; },
   // المحل
@@ -155,7 +155,7 @@ const V = {
     ${s.id ? `<label class="card row"><span class="sp"><h3>ظاهر في التطبيق</h3><span class="mut">إذا طفيته يختفي المحل ويتوقف حسابه</span></span><input type="checkbox" name="active" style="width:26px;height:26px" ${s.active ? 'checked' : ''}></label>` : ''}<button class="btn w">${s.id ? 'حفظ' : 'إضافة المحل'}</button></form>`;
   },
   async drivers() { return people('driver'); }, async customers() { return people('customer'); },
-  async more() { if (me?.role !== 'admin') return go(start()); return bar('المزيد', false) + `<div class="wrap stack">${[['customers', 'users', 'الزبائن'], ['areas', 'pin', 'الأحياء والمراكز'], ['about', 'info', 'عن التطبيق']].map(([h, i, t]) => `<button class="card row" data-go="${h}">${I(i)}<span class="sp">${t}</span>${I('go')}</button>`).join('')}<button class="card row" data-a="logout">${I('out')}<span class="sp">تسجيل الخروج</span></button></div>`; },
+  async more() { if (me?.role !== 'admin') return go(start()); return bar('المزيد', false) + `<div class="wrap stack"><button class="card row" data-a="ascust"><span class="t market">${I('eye')}</span><span class="sp"><h3>تصفح كزبون</h3><span class="mut">شوف التطبيق واطلب منه بدون ما تخرج من حسابك</span></span>${I('go')}</button>${[['customers', 'users', 'الزبائن'], ['areas', 'pin', 'الأحياء والمراكز'], ['about', 'info', 'عن التطبيق']].map(([h, i, t]) => `<button class="card row" data-go="${h}">${I(i)}<span class="sp">${t}</span>${I('go')}</button>`).join('')}<button class="card row" data-a="logout">${I('out')}<span class="sp">تسجيل الخروج</span></button></div>`; },
   async areas() { if (me?.role !== 'admin') return go(start()); home = await api('home'); return bar('الأحياء والمراكز') + `<form class="wrap stack" data-f="areas"><label class="f">كل حي أو مركز في سطر<textarea class="in" name="areas" rows="12" required>${esc(home.areas.join('\n'))}</textarea></label><p class="mut">الزبون يختار منها عند الطلب، والسائق يقدّر أجره عليها.</p><button class="btn w">حفظ</button></form>`; },
 };
 async function people(role) {
@@ -227,6 +227,8 @@ const A = {
   sec: e => { document.querySelectorAll('.chips button').forEach(b => b.classList.toggle('on', b === e)); document.querySelectorAll('[data-s]').forEach(c => c.hidden = e.dataset.v !== '*' && c.dataset.s !== e.dataset.v); },
   deliv: e => { form.delivery = !!e.dataset.v; document.querySelectorAll('#seg button').forEach(b => b.classList.toggle('on', b === e)); $('#addr').hidden = !form.delivery; $('#addr [name=address]').required = form.delivery; },
   gps: e => { const t = e.querySelector('span'); t.textContent = 'نحدد موقعك…'; if (!navigator.geolocation) { t.textContent = 'الموقع غير متاح في هذا الجهاز'; return; } navigator.geolocation.getCurrentPosition(p => { form.lat = p.coords.latitude; form.lng = p.coords.longitude; t.textContent = 'تم تحديد موقعك'; }, () => { t.textContent = 'حدد موقعي على الخريطة'; fail(new Error('ما قدرنا نحدد موقعك، شغّل الموقع واسمح للتطبيق')); }, { enableHighAccuracy: true, timeout: 20000 }); },
+  ascust: async () => { store.set('as', 1); try { me = await api('me'); } catch (e) { store.set('as', null); throw e; } go('home'); },
+  asadmin: async () => { store.set('as', null); me = await api('me'); go('orders'); },
   cartlogin: () => { cur.after = 'cart'; go('login'); },
   online: async () => { me = await api('online', { online: !me.online }); watch(); draw(true); }, open: async () => { me = await api('open', { open: !me.shop.open }); watch(); draw(true); },
   claim: e => feeSheet(e.dataset.id, 'claim'), refee: () => feeSheet(cur.order.id, 'refee', cur.order.fee),
