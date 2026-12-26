@@ -308,6 +308,10 @@ async function api(req, url, b) {
     return { rev, last: lastEv, active: busy.get(u.id), events: since ? (events.get(u.id) || []).filter(e => e.id > since) : [] };
   }
   if (k === 'GET me') return mine();
+  if (k === 'GET mystats') {
+    const [w, sum, id] = u.role === 'driver' ? ['driver_id', 'fee', u.id] : u.role === 'shop' ? ['shop_id', 'total', u.shop_id] : ['customer_id', 'total', u.id];
+    return one(`select count(*) filter (where status='done')::int done, count(*) filter (where not status = any($2))::int running, coalesce(sum(${sum}) filter (where status='done'),0)::float8 money from orders where ${w}=$1`, [id, DONE]);
+  }
   if (k === 'POST logout') { await q('delete from sessions where hash=$1', [u.hash]); sess.delete(u.hash); return {}; }
   if (k === 'POST me') {
     if (b.password) { limit('w' + u.id, 8, 10); const x = await one('select pass from users where id=$1', [u.id]); if (!await checkPass(latin(b.old), x.pass)) bad('كلمة المرور الحالية غير صحيحة');
@@ -416,7 +420,8 @@ async function api(req, url, b) {
 
 // ---- الملفات
 const FILES = {};
-for (const [f, t] of Object.entries({ 'index.html': 'text/html; charset=utf-8', 'app.js': 'text/javascript; charset=utf-8', 'icons.js': 'text/javascript; charset=utf-8', 'style.css': 'text/css; charset=utf-8', 'font-ar.woff2': 'font/woff2', 'font-lat.woff2': 'font/woff2', 'icon.png': 'image/png', 'manifest.json': 'application/manifest+json' })) {
+for (const [f, t] of Object.entries({ 'index.html': 'text/html; charset=utf-8', 'app.js': 'text/javascript; charset=utf-8', 'icons.js': 'text/javascript; charset=utf-8', 'style.css': 'text/css; charset=utf-8', 'font-ar.woff2': 'font/woff2', 'font-lat.woff2': 'font/woff2', 'font-title.woff2': 'font/woff2', 'icon.png': 'image/png', 'manifest.json': 'application/manifest+json' })) {
+  if (!fs.existsSync(path.join(__dirname, f))) { console.warn('ملف ناقص في المستودع:', f); continue; }
   const d = fs.readFileSync(path.join(__dirname, f)); FILES['/' + (f === 'index.html' ? '' : f)] = { d, t, tag: '"' + sha(d).slice(0, 16) + '"', gz: /text|json/.test(t) ? zlib.gzipSync(d) : null };
 }
 const HEAD = { 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer',
