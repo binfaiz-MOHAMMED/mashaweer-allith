@@ -26,6 +26,7 @@ create table if not exists orders(id serial primary key, customer_id int not nul
   area text default '', address text default '', lat float8, lng float8, fee numeric(7,2), fee_status text, declined int[] default '{}', reason text default '',
   history jsonb not null default '[]', created timestamptz default now(), updated timestamptz default now());
 alter table orders add column if not exists problem bool not null default false;
+alter table orders add column if not exists ask jsonb;
 alter table orders add column if not exists receiver text not null default '';
 create index if not exists orders_c on orders(customer_id); create index if not exists orders_s on orders(shop_id);
 create index if not exists orders_d on orders(driver_id); create index if not exists orders_st on orders(status);
@@ -139,7 +140,57 @@ async function move(o, set, cond = 'true', extra = [], by) {
   if (!row) bad('الطلب تغيّر قبل لحظات، حدّث الصفحة', 409);
   touch();
 }
+// التعديل بعد الإرسال: حذف أصناف أو إنقاص كميتها فقط
+const lessItems = (o, list) => {
+  const want = new Map((Array.isArray(list) ? list : []).map(i => [Number(i.id), Number(i.qty)]));
+  const items = o.items.map(i => ({ ...i, qty: want.has(i.id) ? want.get(i.id) : 0 })).filter(i => i.qty !== 0);
+  for (const i of items) { const was = o.items.find(x => x.id === i.id).qty; if (!Number.isInteger(i.qty) || i.qty < 0 || i.qty > was) bad('تقدر تحذف أو تنقص الكمية فقط'); }
+  if (!items.length) bad('إذا تبغى تحذف كل الأصناف، ألغِ الطلب');
+  if (JSON.stringify(items) === JSON.stringify(o.items)) bad('ما غيّرت شيئًا في الطلب');
+  return { items, total: Math.round(items.reduce((a, i) => a + i.price * i.qty, 0) * 100) / 100 };
+};
+const removed = (o, items) => o.items.map(i => [i.qty - (items.find(x => x.id === i.id)?.qty || 0), i.name]).filter(x => x[0] > 0).map(x => `${x[0]}× ${x[1]}`).join('، ');
+const pending = o => o.ask && !o.ask.no;
+const canAsk = o => ['waiting', 'preparing', 'ready'].includes(o.status) && !(o.category === 'laundry' && o.delivery && o.status !== 'waiting');
 const ACTIONS = {
+  edit: ['customer', async (o, u, b) => {
+    if (!['new', 'quoted'].includes(o.status)) bad('المحل قبل الطلب، أرسل له طلب تعديل', 409);
+    if (o.items.length) {
+      const n = lessItems(o, b.items); await move(o, { items: JSON.stringify(n.items), total: o.total == null ? null : n.total });
+      notify(o.owner_id, 'الزبون عدّل الطلب', `الطلب رقم ${o.id}، حذف: ${removed(o, n.items)}`, o.id);
+    } else {
+      const note = txt(b.note, 1000, 'طلبك', true); await move(o, { note, status: 'new', total: null });
+      notify(o.owner_id, 'الزبون عدّل الطلب', `الطلب رقم ${o.id}، راجعه وحدد المبلغ`, o.id);
+    }
+  }],
+  ask: ['customer', async (o, u, b) => {
+    if (!canAsk(o)) bad('ما يمكن التعديل في هذه المرحلة، تواصل مع المحل أو السائق');
+    if (pending(o)) bad('أرسلت طلبًا من قبل، انتظر رد المحل');
+    const cancel = b.type === 'cancel', ask = cancel ? { type: 'cancel' } : { type: 'items', ...lessItems(o, b.items) };
+    if (!cancel) ask.text = removed(o, ask.items);
+    await move(o, { ask: JSON.stringify(ask) });
+    notify(o.owner_id, cancel ? 'الزبون يطلب إلغاء الطلب' : 'الزبون يطلب حذف أصناف', `الطلب رقم ${o.id}${cancel ? '' : ': ' + ask.text}، وافق أو اعتذر`, o.id);
+  }],
+  ask_undo: ['customer', async o => {
+    if (!pending(o)) bad('المحل رد على طلبك، حدّث الصفحة', 409);
+    await move(o, { ask: null }, 'ask is not null'); notify(o.owner_id, 'الزبون تراجع', `كمّل الطلب رقم ${o.id} مثل ما هو`, o.id);
+  }],
+  ask_ok: ['shop', async (o, u, b) => {
+    if (!pending(o) || b.type !== o.ask.type) bad('الزبون غيّر طلبه، حدّث الصفحة', 409);
+    if (o.ask.type === 'cancel') {
+      await move(o, { status: 'cancelled', reason: 'ألغاه الزبون بموافقة المحل', ask: null }, 'ask is not null');
+      notify(o.customer_id, 'أُلغي طلبك', `وافق ${o.shop_name} على الإلغاء`, o.id); notify(o.driver_id, 'أُلغي الطلب', `الطلب رقم ${o.id} من ${o.shop_name}، لا تتحرك له`, o.id);
+    } else {
+      await move(o, { items: JSON.stringify(o.ask.items), total: o.ask.total, ask: null }, 'ask is not null');
+      notify(o.customer_id, 'تعدّل طلبك', `حُذف ${o.ask.text}، والمبلغ صار ${o.ask.total} ريال`, o.id); notify(o.driver_id, 'تعدّل الطلب', `الطلب رقم ${o.id}، قيمته صارت ${o.ask.total} ريال`, o.id);
+    }
+  }],
+  ask_no: ['shop', async (o, u, b) => {
+    if (!pending(o)) bad('الزبون تراجع عن طلبه، حدّث الصفحة', 409);
+    const reason = txt(b.reason, 200) || 'الطلب تجهّز';
+    await move(o, { ask: JSON.stringify({ no: true, type: o.ask.type, reason }) }, 'ask is not null');
+    notify(o.customer_id, o.ask.type === 'cancel' ? 'اعتذر المحل عن الإلغاء' : 'اعتذر المحل عن التعديل', `${o.shop_name}: ${reason}`, o.id);
+  }],
   // الزبون
   cancel: ['customer', async (o, u) => {
     if (!['new', 'quoted'].includes(o.status)) bad('المحل بدأ في الطلب، تواصل معه للإلغاء');
@@ -176,6 +227,7 @@ const ACTIONS = {
   // المحل
   accept: ['shop', async (o, u, b) => {
     if (o.status !== 'new') bad('الطلب مقبول من قبل');
+    if (b.seen != null && Number(b.seen) !== o.total) bad('الزبون عدّل الطلب قبل لحظات، راجعه ثم اقبله', 409);
     if (o.total == null) {
       const total = money(b.total, 'المبلغ');
       await move(o, { status: 'quoted', total }); notify(o.customer_id, 'وصلك سعر الطلب', `${o.shop_name}: ${total} ريال، وافق عشان يبدأ التجهيز`, o.id);
@@ -191,12 +243,12 @@ const ACTIONS = {
     await move(o, { status: 'preparing' }); notify(o.customer_id, 'وصلت ملابسك المغسلة', o.shop_name, o.id);
   }],
   ready: ['shop', async o => {
-    if (o.status !== 'preparing') bad('الطلب ليس قيد التجهيز');
+    if (o.status !== 'preparing') bad('الطلب ليس قيد التجهيز'); if (pending(o)) bad('رد على طلب الزبون أولًا');
     await move(o, { status: 'ready' }); notify(o.customer_id, 'طلبك جاهز', o.delivery ? 'بانتظار السائق يستلمه' : `تفضل عند ${o.shop_name}`, o.id);
     notify(o.driver_id, 'الطلب جاهز للاستلام', `${o.shop_name}، الطلب رقم ${o.id}`, o.id);
   }],
   handover: ['shop', async o => {
-    if (o.delivery || o.status !== 'ready') bad('ما يمكن تسليمه الآن');
+    if (o.delivery || o.status !== 'ready') bad('ما يمكن تسليمه الآن'); if (pending(o)) bad('رد على طلب الزبون أولًا');
     await move(o, { status: 'delivered' }); notify(o.customer_id, 'أكّد استلام طلبك', `${o.shop_name} يقول إنه سلّمك الطلب`, o.id);
   }],
   // السائق
@@ -217,12 +269,12 @@ const ACTIONS = {
     notify(o.customer_id, 'اعتذر السائق', 'ندور لك سائق ثاني', o.id); o.declined.push(u.id); await toDrivers(o);
   }],
   collect: ['driver', async (o, u) => {
-    if (o.driver_id !== u.id || o.status !== 'waiting') bad('ما يمكن الآن');
+    if (o.driver_id !== u.id || o.status !== 'waiting') bad('ما يمكن الآن'); if (pending(o)) bad('الزبون طلب تعديلًا، انتظر رد المحل');
     if (o.fee_status !== 'agreed') bad('انتظر موافقة الزبون على الأجر');
     await move(o, { status: 'collected' }); notify(o.owner_id, 'ملابس في الطريق', `السائق استلم ملابس الطلب رقم ${o.id}`, o.id); notify(o.customer_id, 'السائق استلم الملابس', `في الطريق إلى ${o.shop_name}`, o.id);
   }],
   pick: ['driver', async (o, u) => {
-    if (o.driver_id !== u.id || o.status !== 'ready') bad('الطلب ما جهز بعد');
+    if (o.driver_id !== u.id || o.status !== 'ready') bad('الطلب ما جهز بعد'); if (pending(o)) bad('الزبون طلب تعديلًا، انتظر رد المحل');
     if (o.fee_status !== 'agreed') bad('انتظر موافقة الزبون على الأجر');
     await move(o, { status: 'onway' }); notify(o.customer_id, 'طلبك في الطريق', `${u.name} استلمه من ${o.shop_name}`, o.id); notify(o.owner_id, 'استلم السائق الطلب', `الطلب رقم ${o.id}`, o.id);
   }],
