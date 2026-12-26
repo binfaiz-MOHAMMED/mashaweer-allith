@@ -34,7 +34,7 @@ function signOut() { store.set('as', null); token = null; me = null; store.set('
 
 // ---- النافذة السفلية
 const sheet = h => { $('#sheet').innerHTML = `<div role="dialog" aria-modal="true" class="stack">${h}</div>`; $('#sheet').hidden = false; };
-const shut = () => { $('#sheet').hidden = true; $('#sheet').innerHTML = ''; };
+const shut = () => { stopGps(); $('#sheet').hidden = true; $('#sheet').innerHTML = ''; };
 let yes = null;
 const ask = (t, p, ok, f, badBtn) => { yes = f; sheet(`<h2>${t}</h2><p class="mut">${p}</p><div class="btns"><button class="btn ${badBtn ? 'bad' : ''}" data-a="yes">${ok}</button><button class="btn sec" data-a="shut">رجوع</button></div>`); };
 window.appBack = () => { if (!$('#sheet').hidden) { shut(); return true; } const root = ['', 'home', 'orders', 'me', 'pool', 'products', 'shops', 'drivers', 'more']; if (['', 'choose', start()].includes(route)) return false; if (root.includes(route)) go(start()); else history.length > 1 ? history.back() : go(start()); return true; };
@@ -60,21 +60,23 @@ const time = t => new Date(t).toLocaleString('ar-SA-u-ca-gregory-nu-latn', { wee
 
 const shopCard = s => `<button class="card shop ${s.open ? '' : 'closed'}" data-go="shop/${s.id}">${pic(s.image_id, s.category)}<span class="sp"><h3>${esc(s.name)}</h3><span class="mut">${esc([CAT[s.category][1], s.area].filter(Boolean).join('، '))}</span>${s.hours ? `<span class="mut hrs">${I('clock')}${esc(s.hours)}</span>` : ''}</span><span class="tag ${s.open ? 'ok' : ''}">${s.open ? 'مفتوح' : 'مغلق'}</span></button>`;
 const asking = o => o.ask && !o.ask.no;
+const stopGps = () => { if (cur.gps != null) navigator.geolocation.clearWatch(cur.gps); clearTimeout(cur.gpsEnd); cur.gps = null; };
 const canAsk = o => ['waiting', 'preparing', 'ready'].includes(o.status) && !(o.category === 'laundry' && o.delivery && o.status !== 'waiting') && !asking(o);
 // بطاقة طلب الإلغاء أو حذف الأصناف
 const askCard = o => {
   const r = me.role, a = o.ask, B = (v, t, c = '') => `<button class="btn ${c}" data-a="act" data-v="${v}">${t}</button>`;
   if (DONE.includes(o.status)) return '';
   if (asking(o)) {
-    const what = a.type === 'cancel' ? 'إلغاء الطلب كامل' : `حذف ${esc(a.text)}، والمبلغ يصير ${sar(a.total)}`;
-    return `<div class="card note"><h2>${r === 'customer' ? 'بانتظار رد المحل' : 'الزبون يطلب تعديلًا'}</h2><p>${what}</p>${r === 'shop' ? `<div class="btns">${B('ask_ok', 'موافق')}<button class="btn sec" data-a="askno">ما يمكن</button></div>` : r === 'customer' ? `<div class="btns">${B('ask_undo', 'تراجعت، خلوه مثل ما هو', 'sec')}</div>` : ''}</div>`;
+    const what = a.type === 'cancel' ? 'إلغاء الطلب كامل' : a.type === 'note' ? `<span style="white-space:pre-wrap">${esc(a.note)}</span>${a.total != null ? `<br>السعر بعد التعديل ${sar(a.total)}` : ''}` : `${esc(a.text)}. المبلغ يصير ${sar(a.total)}`;
+    const mine = r === 'customer', priced = a.type === 'note' && a.total != null;
+    return `<div class="card note"><h2>${mine ? (priced ? 'وافق على سعر التعديل' : 'بانتظار رد المحل') : priced ? 'بانتظار موافقة الزبون' : a.type === 'cancel' ? 'الزبون يطلب الإلغاء' : 'الزبون يطلب تعديلًا'}</h2><p>${what}</p>${r === 'shop' && !priced ? `<div class="btns">${a.type === 'note' ? '<button class="btn" data-a="askprice">تحديد السعر</button>' : B('ask_ok', 'موافق')}<button class="btn sec" data-a="askno">ما يمكن</button></div>` : mine ? `<div class="btns">${priced ? B('ask_accept', 'موافق') : ''}${B('ask_undo', 'تراجعت، خلوه مثل ما هو', 'sec')}</div>` : ''}</div>`;
   }
   if (r !== 'customer') return '';
   const no = a?.no && canAsk(o) ? `<div class="card note"><h3>اعتذر المحل عن ${a.type === 'cancel' ? 'الإلغاء' : 'التعديل'}</h3><p>${esc(a.reason)}</p></div>` : '';
-  const some = o.items.length > 1 || o.items[0]?.qty > 1;
-  if (['new', 'quoted'].includes(o.status)) return some || !o.items.length ? `<button class="btn sec w" data-a="edit">${I('edit')}${o.items.length ? 'حذف صنف من الطلب' : 'تعديل الطلب'}</button>` : '';
+  if (o.status === 'onway' && o.delivery) return '<p class="mut" style="text-align:center">السائق استلم الطلب، وما يقبل أي تعديل الآن.</p>';
+  if (['new', 'quoted'].includes(o.status)) return `<button class="btn sec w" data-a="edit">${I('edit')}تعديل الطلب، إضافة أو حذف</button>`;
   if (!canAsk(o)) return '';
-  return `${no}<div class="btns" style="margin-top:12px">${some ? `<button class="btn sec" data-a="edit">${I('edit')}حذف صنف</button>` : ''}<button class="btn bad" data-a="act" data-v="ask">${I('x')}إلغاء الطلب</button></div>`;
+  return `${no}<div class="btns" style="margin-top:12px"><button class="btn sec" data-a="edit">${I('edit')}تعديل الطلب</button><button class="btn bad" data-a="act" data-v="ask">${I('x')}إلغاء الطلب</button></div>`;
 };
 // عروض السائقين
 const offersCard = o => {
@@ -88,11 +90,22 @@ let lf; const leaflet = () => lf ||= new Promise((ok, no) => { const c = documen
 const newMap = (el, lat, lng, z, live) => { const m = L.map(el, { zoomControl: live, attributionControl: true, dragging: live, touchZoom: live, scrollWheelZoom: live, doubleClickZoom: live, boxZoom: false, keyboard: live }).setView([lat, lng], z); m.attributionControl.setPrefix(false); L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a>' }).addTo(m); setTimeout(() => el.isConnected && m.invalidateSize(), 250); return m; };
 async function mountMaps() { const all = [...document.querySelectorAll('.map[data-lat]:not([data-on])')]; if (!all.length) return; try { await leaflet(); } catch { return; } for (const el of all) { if (!el.isConnected || el.dataset.on) continue; el.dataset.on = 1; newMap(el, +el.dataset.lat, +el.dataset.lng, 16, false); } }
 const mapView = (lat, lng) => `<div class="mapwrap"><div class="map" data-lat="${lat}" data-lng="${lng}" role="img" aria-label="موقع التوصيل على الخريطة"></div><span class="pinfix">${PIN}</span></div>`;
-const spot = () => form.lat != null ? `${mapView(form.lat, form.lng)}<button type="button" class="btn sec w" style="margin-top:10px" data-a="pickmap">${I('edit')}تغيير المكان</button>` : `<button type="button" class="btn sec w" data-a="pickmap">${I('pin')}حدد المكان على الخريطة</button>`;
+// بُعد الزبون عن السائق، خط مستقيم
+const km = (a, b) => { const r = Math.PI / 180, h = Math.sin((b.lat - a.lat) * r / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin((b.lng - a.lng) * r / 2) ** 2; return 12742 * Math.asin(Math.sqrt(h)); };
+const farText = o => { if (!cur.here || o.lat == null) return ''; const d = km(cur.here, o); return `${d < 1 ? Math.max(50, Math.round(d * 20) * 50) + ' متر' : d.toFixed(d < 10 ? 1 : 0) + ' كم'} عنك تقريبًا، والطريق أطول`; };
+const locate = loud => { if (!navigator.geolocation || (cur.here && Date.now() - cur.here.t < 180000 && !loud)) return; if (cur.finding) return; cur.finding = true; navigator.geolocation.getCurrentPosition(p => { cur.finding = false; cur.here = { lat: p.coords.latitude, lng: p.coords.longitude, t: Date.now() }; if (['pool', 'order'].includes(route) && $('#sheet').hidden) draw(true); }, () => { cur.finding = false; if (loud) toast('شغّل الموقع واسمح للتطبيق عشان نحسب المسافة'); }, { enableHighAccuracy: true, timeout: 20000, maximumAge: 120000 }); };
+const farBtn = o => o.lat == null ? '<p class="mut">الزبون ما حدد موقعه على الخريطة.</p>' : farText(o) ? `<p style="margin-top:8px"><b>يبعد ${farText(o)}</b></p>` : `<button class="btn sec sm" style="margin-top:10px" data-a="far">${I('pin')}كم يبعد الزبون عني؟</button>`;
+const spot = () => form.lat != null ? `<p class="mut" style="margin-bottom:6px">${form.spot ? 'مكان التوصيل' : 'هذا آخر مكان وصلنا له طلبك، غيّره إذا الطلب لمكان ثاني'}</p>${mapView(form.lat, form.lng)}<button type="button" class="btn sec w" style="margin-top:10px" data-a="pickmap">${I('edit')}تغيير المكان</button>` : `<button type="button" class="btn sec w" data-a="pickmap">${I('pin')}حدد المكان على الخريطة</button>`;
 // خطوة المحل قبل تسليم الطلب: ملف الأصناف والأسعار على واتساب الزبون
-const billCard = o => me.role !== 'shop' || o.total == null || !['ready', 'onway'].includes(o.status) ? '' : o.bill_sent
-  ? `<div class="card row"><span class="tag ok">تم</span><span class="sp">فتحت واتساب لإرسال ملف الطلب للزبون</span><button class="btn sec sm" data-a="pdf">أعد الإرسال</button></div>`
-  : `<div class="card note"><h2>أرسل ملف الطلب للزبون</h2><p>ملف PDF بالأصناف والأسعار، أرسله قبل ما تسلّم الطلب${o.delivery ? ' للسائق' : ''}.</p><button class="btn w" style="background:#1B7A4B;margin-top:12px" data-a="pdfnow">${I('chat')}أرسله على واتساب الزبون</button></div>`;
+const billCard = o => {
+  if (me.role !== 'shop' || o.total == null || ['cancelled', 'rejected'].includes(o.status)) return '';
+  const card = (t, p, b, red) => `<div class="card ${red ? '' : 'note'}" ${red ? 'style="background:#FBE6E4"' : ''}><h2>${t}</h2><p>${p}</p><button class="btn w" style="background:#1B7A4B;margin-top:12px" data-a="pdfnow">${I('chat')}${b}</button></div>`;
+  if (o.bill_stale) return card('أرسل الملف المعدّل للزبون', 'الطلب تغيّر بعد ما أرسلت ملفه. ما يتسلّم الطلب قبل ما ترسل الملف الجديد.', 'إرسال الملف المعدّل', 1);
+  const due = ['onway', 'delivered'].includes(o.status) || (o.status === 'done' && Date.now() - new Date(o.updated) < 864e5);
+  if (!due) return '';
+  return o.bill_sent ? `<div class="card row"><span class="tag ok">تم</span><span class="sp">فتحت واتساب لإرسال ملف الطلب للزبون</span><button class="btn sec sm" data-a="pdfnow">أعد الإرسال</button></div>`
+    : card('أرسل ملف الطلب للزبون', `${o.delivery ? 'السائق استلم الطلب' : 'الزبون استلم طلبه'}. أرسل له ملف PDF بالأصناف والأسعار.`, 'أرسله على واتساب الزبون');
+};
 const flow = o => !o.delivery ? ['new', 'preparing', 'ready', 'delivered', 'done'] : o.category === 'laundry' ? ['new', 'waiting', 'collected', 'preparing', 'ready', 'onway', 'delivered', 'done'] : ['new', 'preparing', 'ready', 'onway', 'delivered', 'done'];
 // رحلة الطلب: السنبوك يبحر من المحل إلى البيت
 const voyage = o => { if (['rejected', 'cancelled'].includes(o.status)) return ''; const l = flow(o), i = o.status === 'quoted' ? .5 : l.indexOf(o.status), p = Math.round(i / (l.length - 1) * 100); return `<span class="voy" role="img" aria-label="${esc(ST[o.status][0])}">${I('store')}<span class="sail" style="--p:${p}%"><i></i><b></b>${P('boat')}</span>${I(o.delivery ? 'home' : 'check')}</span>`; };
@@ -156,10 +169,10 @@ const V = {
     return bar({ customer: 'طلباتي', shop: 'طلبات ' + esc(me.shop?.name), driver: 'مشاويري', admin: 'لوحة الإدارة' }[me.role], false) + `<div class="wrap">${top}${prob.length ? `<h2 class="gap">بلاغات تحتاج متابعتك</h2>${list(prob.map(orderCard))}` : ''}${on.length > prob.length ? `<h2 class="gap">جارية</h2>${list(on.filter(o => !prob.includes(o)).map(orderCard))}` : ''}${off.length ? `<h2 class="gap">سابقة</h2>${list(off.map(orderCard))}` : ''}${!mine.length ? empty('orders', 'ما فيه طلبات', { customer: 'طلباتك بتظهر هنا.', shop: 'أول ما يطلب زبون بيوصلك تنبيه.', driver: 'خذ مشوارًا من صفحة المتاحة.', admin: 'أضف المحلات والسائقين، وبعدها تبدأ الطلبات.' }[me.role]) : ''}</div>`;
   },
   async pool() {
-    if (me?.role !== 'driver') return go(start());
+    if (me?.role !== 'driver') return go(start()); if (store.get('far')) locate();
     const [m, all] = await Promise.all([api('me'), api('orders')]); me = m; const a = all.filter(o => !o.driver_name);
     return bar('مشاوير متاحة', false) + `<div class="wrap stack"><button class="card row duty ${me.online ? 'on' : ''}" data-a="online"><span class="sp"><h3>${me.online ? 'أنت متصل، توصلك التنبيهات' : 'أنت غير متصل'}</h3><span class="mut">${me.online ? 'اضغط للتوقف' : 'اضغط لتستقبل مشاوير جديدة'}</span></span><span class="sw ${me.online ? 'on' : ''}"></span></button>
-    ${a.map(o => `<div class="card trip"><div class="row">${pic(o.shop_image, o.category)}<div class="sp"><h3>${esc(o.shop_name)}</h3><p class="mut num">رقم ${o.id}، ${time(o.created)}</p></div><span class="tag ${ST[o.status][1]}">${o.status === 'ready' ? 'جاهز' : o.category === 'laundry' && o.status === 'waiting' ? 'ذهاب وعودة' : 'يتجهز'}</span></div>${o.my_fee != null ? `<p style="margin-top:10px">عرضك <b class="num">${o.my_fee} ريال</b>، بانتظار اختيار الزبون.</p>` : ''}<div class="road"><b>${esc(o.shop_area || 'الليث')}</b><i></i><b>${esc(o.area)}</b></div><div class="btns">${offerBtns(o)}<button class="btn sec sm" data-go="order/${o.id}">التفاصيل</button></div></div>`).join('')}
+    ${a.map(o => `<div class="card trip"><div class="row">${pic(o.shop_image, o.category)}<div class="sp"><h3>${esc(o.shop_name)}</h3><p class="mut num">رقم ${o.id}، ${time(o.created)}</p></div><span class="tag ${ST[o.status][1]}">${o.status === 'ready' ? 'جاهز' : o.category === 'laundry' && o.status === 'waiting' ? 'ذهاب وعودة' : 'يتجهز'}</span></div>${o.my_fee != null ? `<p style="margin-top:10px">عرضك <b class="num">${o.my_fee} ريال</b>، بانتظار اختيار الزبون.</p>` : ''}<div class="road"><b>${esc(o.shop_area || 'الليث')}</b><i></i><b>${esc(o.area)}</b></div>${farBtn(o)}<div class="btns">${offerBtns(o)}<button class="btn sec sm" data-go="order/${o.id}">التفاصيل</button></div></div>`).join('')}
     ${a.length ? '' : empty('driver', 'ما فيه مشاوير الآن', 'خلك متصل، ويوصلك تنبيه أول ما ينزل مشوار.')}</div>`;
   },
   async order(id) {
@@ -173,7 +186,7 @@ const V = {
         <div class="line"><span class="sp">${esc(o.shop_name)}</span>${o.total == null ? '<span class="mut">بانتظار تسعير المحل</span>' : sar(o.total)}</div>${o.fee != null ? `<div class="line"><span class="sp">أجر السائق</span>${sar(o.fee)}</div>` : ''}
         ${o.total != null && (o.fee_status === 'agreed' || !o.delivery) ? `<div class="line tot"><b class="sp">الإجمالي نقدًا</b>${sar(o.total + (o.fee || 0))}</div>` : ''}${o.total != null && r !== 'driver' ? `<button class="btn sec w" style="margin-top:12px" data-a="pdf">${I('orders')}${r === 'customer' ? 'ملف PDF للطلب' : 'أرسل PDF للزبون'}</button>` : ''}</div>
       ${own ? `<div class="card">${call('المحل', o.shop_name, r !== 'shop' && o.shop_phone)}${call(o.customer_verified && r !== 'customer' ? 'الزبون، رقمه مؤكد' : 'الزبون', o.customer_name, r !== 'customer' && o.customer_phone)}${call('المستلم', 'الشخص اللي يستلم الطلب', r !== 'customer' && o.receiver)}${call('السائق', o.driver_name, r !== 'driver' && o.driver_phone)}</div>` : ''}
-      ${o.delivery ? `<div class="card"><h2>التوصيل</h2>${o.shop_maps && r !== 'shop' ? `<div class="line"><a href="${esc(o.shop_maps)}" target="_blank">موقع ${esc(o.shop_name)}</a></div>` : ''}<div class="line"><span>${esc(o.area)}${o.address ? '، ' + esc(o.address) : ''}</span></div>${o.receiver && r === 'customer' ? `<div class="line"><span class="sp">جوال المستلم</span><span class="num">${esc(o.receiver)}</span></div>` : ''}${o.short_address ? `<div class="line" style="align-items:center"><span class="sp">العنوان المختصر<br><b class="num" dir="ltr" style="letter-spacing:1px">${esc(o.short_address)}</b></span><button class="btn sec sm" data-a="copy" data-v="${esc(o.short_address)}">نسخ</button></div>` : ''}${map ? mapView(o.lat, o.lng) + `<a class="btn sec w" style="margin-top:10px" target="_blank" href="${map}">${I('pin')}${r === 'driver' ? 'ابدأ التوجيه في خرائط قوقل' : 'افتح في خرائط قوقل'}</a>` : ''}</div>` : `<div class="card row">${I('store')}<span>${o.category === 'carwash' ? 'الخدمة عند المغسلة' : 'الزبون يستلم من المحل'}</span></div>`}
+      ${o.delivery ? `<div class="card"><h2>التوصيل</h2>${o.shop_maps && r !== 'shop' ? `<div class="line"><a href="${esc(o.shop_maps)}" target="_blank">موقع ${esc(o.shop_name)}</a></div>` : ''}<div class="line"><span>${esc(o.area)}${o.address ? '، ' + esc(o.address) : ''}</span></div>${o.receiver && r === 'customer' ? `<div class="line"><span class="sp">جوال المستلم</span><span class="num">${esc(o.receiver)}</span></div>` : ''}${o.short_address ? `<div class="line" style="align-items:center"><span class="sp">العنوان المختصر<br><b class="num" dir="ltr" style="letter-spacing:1px">${esc(o.short_address)}</b></span><button class="btn sec sm" data-a="copy" data-v="${esc(o.short_address)}">نسخ</button></div>` : ''}${r === 'driver' ? farBtn(o) : ''}${map ? mapView(o.lat, o.lng) + `<a class="btn sec w" style="margin-top:10px" target="_blank" href="${map}">${I('pin')}${r === 'driver' && o.driver_name ? 'ابدأ التوجيه في خرائط قوقل' : r === 'driver' ? 'شوف الطريق في خرائط قوقل' : 'افتح في خرائط قوقل'}</a>` : ''}</div>` : `<div class="card row">${I('store')}<span>${o.category === 'carwash' ? 'الخدمة عند المغسلة' : 'الزبون يستلم من المحل'}</span></div>`}
       ${o.history ? `<div class="card">${steps(o)}</div>` : ''}
       ${r === 'admin' && !DONE.includes(o.status) ? `<div class="btns">${o.driver_name && ['waiting', 'preparing', 'ready'].includes(o.status) ? '<button class="btn sec" data-a="act" data-v="unassign">سحب السائق</button>' : ''}${o.status === 'delivered' ? '<button class="btn" data-a="act" data-v="admin_done">إنهاء كمكتمل</button>' : ''}<button class="btn bad" data-a="act" data-v="admin_cancel">إلغاء الطلب</button></div>` : ''}</div>`;
   },
@@ -194,7 +207,7 @@ const V = {
     <button class="card row" data-a="pw">${I('gear')}<span class="sp">تغيير كلمة المرور</span>${I('go')}</button><button class="card row" data-go="about">${I('info')}<span class="sp">عن التطبيق</span>${I('go')}</button><button class="card row" data-a="logout">${I('out')}<span class="sp">تسجيل الخروج</span></button>
     ${me.role === 'customer' && !me.as ? '<button class="card row" style="color:var(--bad)" data-a="delme">' + I('trash') + '<span class="sp">حذف حسابي</span></button>' : ''}</div>`;
   },
-  async about() { return scene(`<button class="ib" data-a="back" aria-label="رجوع">${I('back')}</button><h1>مشاوير الليث</h1><p>محلات المحافظة وسائقوها في مكان واحد</p>`, 'tall') + `<div class="wrap stack"><div class="card"><div class="line"><span class="sp mut">إعداد</span><b>محمد فايز المهداوي</b></div><div class="line"><span class="sp mut">للتواصل</span><a href="mailto:binfaiz@gmail.com">binfaiz@gmail.com</a></div><div class="line"><span class="sp mut">الإصدار</span><span class="num">1.6</span></div></div></div>`; },
+  async about() { return scene(`<button class="ib" data-a="back" aria-label="رجوع">${I('back')}</button><h1>مشاوير الليث</h1><p>محلات المحافظة وسائقوها في مكان واحد</p>`, 'tall') + `<div class="wrap stack"><div class="card"><div class="line"><span class="sp mut">إعداد</span><b>محمد فايز المهداوي</b></div><div class="line"><span class="sp mut">للتواصل</span><a href="mailto:binfaiz@gmail.com">binfaiz@gmail.com</a></div><div class="line"><span class="sp mut">الإصدار</span><span class="num">1.7</span></div></div></div>`; },
   // المحل
   async products(id) {
     const sid = me?.role === 'shop' ? me.shop.id : id; if (!sid) return go(start());
@@ -262,7 +275,7 @@ function nowCard(o) {
     if (s === 'quoted') return C('بانتظار موافقة الزبون', 'لا تبدأ إلا بعد ما يوافق على المبلغ.');
     if (s === 'waiting') return C('السائق يجيب الملابس', o.driver_name ? esc(o.driver_name) + ' ماسك الطلب.' : 'بانتظار سائق يأخذ المشوار.');
     if (s === 'collected') return C('الملابس في الطريق لك', '', B('received', 'وصلتني الملابس'));
-    if (s === 'preparing') return C('جهّز الطلب', '', B('ready', 'الطلب جاهز، أرسل ملفه للزبون'));
+    if (s === 'preparing') return C('جهّز الطلب', '', B('ready', 'الطلب جاهز'));
     if (s === 'ready') return o.delivery ? C('بانتظار السائق', o.driver_name ? esc(o.driver_name) + ' يستلمه منك.' : 'ما أخذه سائق للحين.') : C('بانتظار الزبون', '', B('handover', 'سلّمته للزبون'));
     return C('مع السائق', esc(o.driver_name) + ' يوصله للزبون.');
   }
@@ -294,7 +307,7 @@ async function makePdf(o) {
     T('مشاوير الليث', R, 118, 84, { f: 'Lalezar', c: '#fff' }); T('ملخص الطلب رقم ' + o.id, R, 188, 38, { c: '#fff' }); y = 360;
     const info = (l, v) => { if (!v) return; T(l, R, y, 28, { c: '#51686E' }); for (const line of wrap(v, 760, 32)) { T(line, R - 210, y, 32); y += 50; } y += 4; };
     info('التاريخ', new Date(o.created).toLocaleString('ar-SA-u-ca-gregory-nu-latn', { dateStyle: 'long', timeStyle: 'short' }));
-    info('المحل', o.shop_name + (o.shop_phone ? '، ' + o.shop_phone : '')); info('الزبون', o.customer_name);
+    info('المحل', o.shop_name); info('الزبون', o.customer_name);
     info('الاستلام', o.delivery ? 'توصيل إلى ' + o.area : o.category === 'carwash' ? 'الخدمة عند المغسلة' : 'من المحل'); if (['cancelled', 'rejected'].includes(o.status)) info('الحالة', ST[o.status][0]);
     y += 16;
     if (o.items.length) {
@@ -317,12 +330,12 @@ async function makePdf(o) {
 const pdfText = o => `مشاوير الليث، الطلب رقم ${o.id} من ${o.shop_name}\n${o.items.map(i => `${i.qty}× ${i.name}: ${Math.round(i.price * i.qty * 100) / 100} ريال`).join('\n') || o.note}\nقيمة الطلب: ${o.total} ريال${o.fee_status === 'agreed' ? `\nأجر التوصيل: ${o.fee} ريال\nالإجمالي: ${o.total + o.fee} ريال` : ''}`;
 const pdfSheet = fresh => {
   const o = cur.order, mine = me.role === 'customer'; cur.pdf = makePdf(o); cur.pdf.catch(() => {});
-  sheet(`<div style="text-align:center"><span class="isle" style="width:112px;height:112px;margin-bottom:8px">${P('bag')}</span><h2>${fresh ? 'وصل طلبك للمحل' : me.role === 'shop' ? 'أرسل ملف الطلب للزبون' : 'ملخص الطلب PDF'}</h2><p class="mut">${mine ? 'جهزنا لك ملف PDF بأصنافك وأسعارها.' : `ملف PDF بأصناف ${esc(o.customer_name)} وأسعارها${me.role === 'shop' && o.status === 'ready' ? '، أرسله قبل ما تسلّم الطلب' : ''}.`}</p></div><button class="btn w" style="background:#1B7A4B" data-a="pdfsend" data-v="wa">${I('chat')}${mine ? 'أرسله على واتساب' : 'أرسله لواتساب الزبون'}</button><button class="btn sec w" data-a="pdfsend" data-v="any">${window.Native || navigator.share ? 'مشاركة أو حفظ' : 'تنزيل الملف'}</button><button class="btn sec w" data-a="shut">إغلاق</button>`);
+  sheet(`<div style="text-align:center"><span class="isle" style="width:112px;height:112px;margin-bottom:8px">${P('bag')}</span><h2>${fresh ? 'وصل طلبك للمحل' : me.role === 'shop' ? 'أرسل ملف الطلب للزبون' : 'ملخص الطلب PDF'}</h2><p class="mut">${mine ? 'جهزنا لك ملف PDF بأصنافك وأسعارها.' : `ملف PDF بأصناف ${esc(o.customer_name)} وأسعارها.`}</p></div><button class="btn w" style="background:#1B7A4B" data-a="pdfsend" data-v="wa">${I('chat')}${mine ? 'أرسله على واتساب' : 'أرسله لواتساب الزبون'}</button><button class="btn sec w" data-a="pdfsend" data-v="any">${window.Native || navigator.share ? 'مشاركة أو حفظ' : 'تنزيل الملف'}</button><button class="btn sec w" data-a="shut">إغلاق</button>`);
 };
 
 // ---- الأوامر
 const feeSheet = (id, act, v = '') => sheet(`<form class="stack" data-f="fee" data-id="${id}" data-act="${act}"><h2>كم أجر التوصيل؟</h2>${field('المبلغ بالريال', 'fee', v, 'inputmode="decimal" required')}<p class="mut">يوصل عرضك للزبون مع عروض بقية السائقين، وهو يختار.</p><button class="btn w">إرسال للزبون</button><button type="button" class="btn sec w" data-a="shut">رجوع</button></form>`);
-const act = async (v, b = {}) => { const o = await api(`orders/${cur.order.id}/${v}`, b); shut(); watch(); if (v === 'approve' || (v === 'ready' && !o.bill_sent)) cur.offer = o.id; if (o.gone) go(start()); else draw(true); };
+const act = async (v, b = {}) => { const o = await api(`orders/${cur.order.id}/${v}`, b); shut(); watch(); if (v === 'approve') cur.offer = o.id; if (o.gone) go(start()); else draw(true); };
 const A = {
   back: () => window.appBack(), shut, yes: async () => { const f = yes; shut(); await f(); }, logout: async () => { try { await api('logout', {}); } catch {} signOut(); },
   q: async e => {
@@ -333,15 +346,27 @@ const A = {
   sec: e => { document.querySelectorAll('.chips button').forEach(b => b.classList.toggle('on', b === e)); document.querySelectorAll('[data-s]').forEach(c => c.hidden = e.dataset.v !== '*' && c.dataset.s !== e.dataset.v); },
   deliv: e => { form.delivery = !!e.dataset.v; document.querySelectorAll('#seg button').forEach(b => b.classList.toggle('on', b === e)); $('#addr').hidden = !form.delivery; $('#addr [name=address]').required = form.delivery; },
   pickmap: async () => {
-    sheet(`<h2>حدد مكان التوصيل</h2><p class="mut">حرّك الخريطة لين يصير الدبوس فوق البيت.</p><div class="mapwrap"><div class="map big" id="picker"></div><span class="pinfix">${PIN}</span></div><button class="btn sec w" data-a="gps">${I('pin')}<span>موقعي الآن</span></button><button class="btn w" data-a="mapok">هذا هو المكان</button><button class="btn sec w" data-a="shut">رجوع</button>`);
+    sheet(`<h2>حدد مكان التوصيل</h2><p class="mut" id="acc">حرّك الخريطة لين يصير رأس الدبوس فوق البيت بالضبط.</p><div class="mapwrap"><div class="map big" id="picker"></div><span class="pinfix">${PIN}</span></div><div class="btns"><button class="btn sec sm" data-a="gps">${I('pin')}<span>موقعي الآن</span></button><button class="btn sec sm" data-a="gmap">تأكد في خرائط قوقل</button></div><button class="btn w" data-a="mapok">هذا هو المكان</button><button class="btn sec w" data-a="shut">رجوع</button>`);
     await leaflet(); if (!$('#picker')) return;
-    const has = form.lat != null; cur.map = newMap($('#picker'), has ? form.lat : 20.1497, has ? form.lng : 40.2728, has ? 17 : 13, true); if (!has) A.gps();
+    const has = form.lat != null; cur.map = newMap($('#picker'), has ? form.lat : 20.1497, has ? form.lng : 40.2728, has ? 17 : 13, true); cur.placed = has;
+    cur.map.on('dragstart zoomstart', e => { if (!cur.auto) { cur.placed = true; stopGps(); } }); if (!has) A.gps();
   },
-  gps: () => { const t = $('#sheet [data-a=gps] span'); if (!t) return; if (!navigator.geolocation) { t.textContent = 'تحديد الموقع غير متاح في هذا الجهاز'; return; } t.textContent = 'نحدد موقعك…'; navigator.geolocation.getCurrentPosition(p => { if (t.isConnected) { t.textContent = 'موقعي الآن'; cur.map.setView([p.coords.latitude, p.coords.longitude], 17); } }, () => { if (t.isConnected) { t.textContent = 'موقعي الآن'; toast('ما قدرنا نحدد موقعك تلقائيًا، حرّك الخريطة بنفسك'); } }, { enableHighAccuracy: true, timeout: 20000 }); },
+  // نقرأ الموقع عدة مرات ونأخذ الأدق، لأن أول قراءة من الجوال تكون غالبًا تقريبية
+  gps: () => {
+    const t = $('#sheet [data-a=gps] span'), say = m => { if ($('#acc')) $('#acc').textContent = m; }; if (!t) return; stopGps();
+    if (!navigator.geolocation) return say('تحديد الموقع غير متاح في هذا الجهاز، حرّك الخريطة بنفسك.');
+    const map = cur.map; let best = null; t.textContent = 'نحدد موقعك…'; say('نحدد موقعك بدقة، انتظر ثواني…');
+    const end = () => { stopGps(); if (!t.isConnected) return; t.textContent = 'موقعي الآن'; if (best == null) say('ما قدرنا نحدد موقعك. شغّل الموقع (GPS) أو حرّك الخريطة بنفسك.'); else if (best > 100) say(`الموقع تقريبي، ممكن يبعد ${best >= 1000 ? (best / 1000).toFixed(1) + ' كم' : Math.round(best) + ' متر'}. حرّك الخريطة لين يصير الدبوس فوق البيت.`); else say(`حددنا موقعك بدقة ${Math.round(best)} متر تقريبًا. تأكد أن الدبوس فوق البيت.`); };
+    cur.gps = navigator.geolocation.watchPosition(p => { const a = p.coords.accuracy ?? 9999; if (!t.isConnected) return stopGps(); if (best != null && a >= best) return; best = a; cur.auto = true; map.setView([p.coords.latitude, p.coords.longitude], a > 500 ? 14 : 17, { animate: false }); cur.auto = false; if (a <= 100) cur.placed = true; if (a <= 20) end(); }, e => { if (e.code === 1 || best == null) end(); }, { enableHighAccuracy: true, timeout: 25000, maximumAge: 0 });
+    cur.gpsEnd = setTimeout(end, 15000);
+  },
+  gmap: () => { const c = cur.map.getCenter(); window.open(`https://www.google.com/maps/search/?api=1&query=${c.lat.toFixed(6)},${c.lng.toFixed(6)}`, '_blank'); },
   mapok: async () => {
-    const c = cur.map.getCenter(); form.lat = +c.lat.toFixed(6); form.lng = +c.lng.toFixed(6); shut(); $('#spot').innerHTML = spot(); mountMaps();
+    if (!cur.placed) throw new Error('حرّك الخريطة لين يصير الدبوس فوق البيت، ثم أكّد');
+    stopGps(); const c = cur.map.getCenter(); form.lat = +c.lat.toFixed(6); form.lng = +c.lng.toFixed(6); form.spot = true; shut(); $('#spot').innerHTML = spot(); mountMaps();
     const r = await api(`short?lat=${form.lat}&lng=${form.lng}`).catch(() => ({})), i = $('[name=short]'); if (i && r.short) { i.value = r.short; toast('عنوانك المختصر ' + r.short); }
   },
+  far: () => { store.set('far', 1); locate(true); },
   copy: async e => { try { await navigator.clipboard.writeText(e.dataset.v); toast('انتسخ'); } catch { toast(e.dataset.v); } },
   choose: e => { const f = cur.order.offers.find(x => x.driver == e.dataset.id); ask(`تختار ${esc(f.name)}؟`, `أجر التوصيل ${f.fee} ريال، تدفعه نقدًا عند الاستلام.`, 'أختاره', () => act('choose', { driver: f.driver, fee: f.fee })); },
   unclaim: e => { const id = e.dataset.id; ask('تسحب عرضك؟', 'تقدر تقدم عرضًا جديدًا إذا ما اختار الزبون سائقًا.', 'سحب العرض', async () => { await api(`orders/${id}/unclaim`, {}); watch(); draw(true); }, 1); },
@@ -357,23 +382,30 @@ const A = {
   reject: () => sheet(`<form class="stack" data-f="reject"><h2>سبب الاعتذار</h2>${field('يوصل للزبون', 'reason', '', 'maxlength="200" placeholder="الصنف غير متوفر"', 'اختياري')}<button class="btn bad w">إرسال الاعتذار</button><button type="button" class="btn sec w" data-a="shut">رجوع</button></form>`),
   empty: () => ask('تفرّغ السلة؟', 'تنحذف كل الأصناف اللي أضفتها.', 'إفراغ السلة', () => { clearCart(); draw(); }, 1),
   askno: () => sheet(`<form class="stack" data-f="askno"><h2>ليش ما يمكن؟</h2>${field('يوصل للزبون', 'reason', '', 'maxlength="200" placeholder="الطلب تجهّز"', 'اختياري')}<button class="btn w">إرسال الرد</button><button type="button" class="btn sec w" data-a="shut">رجوع</button></form>`),
-  edit: () => {
+  edit: async () => {
     const o = cur.order;
-    if (!o.items.length) return sheet(`<form class="stack" data-f="editnote"><h2>تعديل الطلب</h2><label class="f">احذف أو غيّر اللي تبغاه<textarea class="in" name="note" required maxlength="1000" rows="6">${esc(o.note)}</textarea></label>${o.status === 'quoted' ? '<p class="mut">المحل بيرسل لك سعرًا جديدًا بعد التعديل.</p>' : ''}<button class="btn w">حفظ التعديل</button><button type="button" class="btn sec w" data-a="shut">رجوع</button></form>`);
-    form.edit = Object.fromEntries(o.items.map(i => [i.id, i.qty])); A.editq();
+    if (!o.items.length) return sheet(`<form class="stack" data-f="editnote"><h2>تعديل الطلب</h2><label class="f">أضف أو احذف أو غيّر اللي تبغاه<textarea class="in" name="note" required maxlength="1000" rows="6">${esc(o.note)}</textarea></label>${o.status === 'new' ? '' : '<p class="mut">المحل بيرسل لك سعرًا جديدًا، ويتعدل الطلب بعد موافقتك عليه.</p>'}<button class="btn w">حفظ التعديل</button><button type="button" class="btn sec w" data-a="shut">رجوع</button></form>`);
+    const s = await api('shop/' + o.shop_id).catch(() => ({ products: [] })), live = s.products.filter(p => p.available);
+    form.edit = Object.fromEntries(o.items.map(i => [i.id, i.qty])); form.all = [...o.items.map(i => ({ ...i, was: i.qty, max: live.some(p => p.id === i.id) ? 99 : i.qty })), ...live.filter(p => !o.items.some(i => i.id === p.id)).map(p => ({ id: p.id, name: p.name, price: p.price, was: 0, max: 99 }))]; A.editq();
   },
   editq: e => {
-    const o = cur.order, m = form.edit; if (e) m[e.dataset.id] = Math.max(0, Math.min(o.items.find(i => i.id == e.dataset.id).qty, m[e.dataset.id] + +e.dataset.v));
-    const left = o.items.filter(i => m[i.id]), same = o.items.every(i => m[i.id] === i.qty), now = ['new', 'quoted'].includes(o.status), b = (i, v, ic, l, off) => `<button type="button" class="ib" data-a="editq" data-id="${i.id}" data-v="${v}" aria-label="${l} ${esc(i.name)}" ${off ? 'disabled style="opacity:.3"' : ''}>${I(ic)}</button>`;
-    sheet(`<h2>حذف من الطلب</h2><div class="card">${o.items.map(i => `<div class="line" style="align-items:center"><div class="sp" ${m[i.id] ? '' : 'style="opacity:.5;text-decoration:line-through"'}><h3>${esc(i.name)}</h3>${sar(i.price * (m[i.id] || i.qty))}</div>${m[i.id] ? `<span class="qty">${b(i, 1, 'plus', 'زيادة', m[i.id] === i.qty)}<b class="num">${m[i.id]}</b>${b(i, -1, 'minus', 'إنقاص')}</span><button type="button" class="ib" style="color:var(--bad)" data-a="editq" data-id="${i.id}" data-v="-99" aria-label="حذف ${esc(i.name)}">${I('trash')}</button>` : `<button type="button" class="btn sec sm" data-a="editq" data-id="${i.id}" data-v="99">رجّعه</button>`}</div>`).join('')}<div class="line tot"><b class="sp">المجموع بعد الحذف</b>${sar(left.reduce((a, i) => a + i.price * m[i.id], 0))}</div></div>
-      <p class="mut">${!left.length ? 'إذا ما تبغى شيئًا من الطلب، ارجع واضغط «إلغاء الطلب».' : now ? 'المحل ما قبل الطلب للحين، والتعديل يتم مباشرة.' : 'المحل بدأ في الطلب، فلازم يوافق على الحذف.'}</p><button class="btn w" data-a="editsend" ${same || !left.length ? 'disabled' : ''}>${now ? 'حفظ التعديل' : 'إرسال للمحل'}</button><button class="btn sec w" data-a="shut">رجوع</button>`);
+    const o = cur.order, m = form.edit, all = form.all, now = ['new', 'quoted'].includes(o.status), top = $('#sheet>div')?.scrollTop || 0, find = $('[data-efind]')?.value || '';
+    if (e) { const i = all.find(x => x.id == e.dataset.id); m[i.id] = Math.max(0, Math.min(i.max, (m[i.id] || 0) + +e.dataset.v)); }
+    const b = (i, v, ic, l, off) => `<button type="button" class="ib" data-a="editq" data-id="${i.id}" data-v="${v}" aria-label="${l} ${esc(i.name)}" ${off ? 'disabled style="opacity:.3"' : ''}>${I(ic)}</button>`;
+    const row = i => `<div class="line" data-n="${esc(i.name)}" style="align-items:center"><div class="sp" ${i.was && !m[i.id] ? 'style="opacity:.5;text-decoration:line-through"' : ''}><h3>${esc(i.name)}</h3>${sar(i.price)}</div>${m[i.id] ? `<span class="qty">${b(i, 1, 'plus', 'زيادة', m[i.id] >= i.max)}<b class="num">${m[i.id]}</b>${b(i, -1, 'minus', 'إنقاص')}</span><button type="button" class="ib" style="color:var(--bad)" data-a="editq" data-id="${i.id}" data-v="-99" aria-label="حذف ${esc(i.name)}">${I('trash')}</button>` : `<button type="button" class="btn sec sm" data-a="editq" data-id="${i.id}" data-v="${i.was || 1}">${i.was ? 'رجّعه' : 'إضافة'}</button>`}</div>`;
+    const inOrder = all.filter(i => i.was || m[i.id]), more = all.filter(i => !i.was && !m[i.id]), left = all.filter(i => m[i.id]), same = all.every(i => (m[i.id] || 0) === i.was);
+    sheet(`<h2>تعديل الطلب</h2><div class="card">${inOrder.map(row).join('')}<div class="line tot"><b class="sp">المجموع بعد التعديل</b>${sar(left.reduce((a, i) => a + i.price * m[i.id], 0))}</div></div>
+      ${more.length ? `<h3>أضف من ${esc(o.shop_name)}</h3>${more.length > 6 ? '<input class="in" type="search" data-efind placeholder="ابحث عن صنف" aria-label="ابحث عن صنف">' : ''}<div class="card" id="emore">${more.map(row).join('')}</div>` : ''}
+      <p class="mut">${!left.length ? 'إذا ما تبغى شيئًا من الطلب، ارجع واضغط «إلغاء الطلب».' : now ? 'المحل ما قبل الطلب للحين، والتعديل يتم مباشرة.' : 'المحل بدأ في الطلب، فيوصله تعديلك ويوافق عليه.'}</p><button class="btn w" data-a="editsend" ${same || !left.length ? 'disabled' : ''}>${now ? 'حفظ التعديل' : 'إرسال التعديل للمحل'}</button><button class="btn sec w" data-a="shut">رجوع</button>`);
+    if (find && $('[data-efind]')) { $('[data-efind]').value = find; $('[data-efind]').dispatchEvent(new Event('input', { bubbles: true })); } $('#sheet>div').scrollTop = top;
   },
-  editsend: async () => { const o = cur.order, now = ['new', 'quoted'].includes(o.status), items = Object.entries(form.edit).filter(([, q]) => q).map(([id, qty]) => ({ id: +id, qty })); await act(now ? 'edit' : 'ask', { type: 'items', items }); toast(now ? 'تعدّل طلبك' : 'وصل طلبك للمحل'); },
+  editsend: async () => { const o = cur.order, now = ['new', 'quoted'].includes(o.status), items = Object.entries(form.edit).filter(([, q]) => q).map(([id, qty]) => ({ id: +id, qty })); await act(now ? 'edit' : 'ask', { type: 'items', items }); toast(now ? 'تعدّل طلبك' : 'وصل تعديلك للمحل'); },
+  askprice: () => sheet(`<form class="stack" data-f="askprice"><h2>كم المبلغ بعد التعديل؟</h2><p style="white-space:pre-wrap">${esc(cur.order.ask.note)}</p>${field('المبلغ الكامل بالريال', 'total', cur.order.total, 'inputmode="decimal" required')}<button class="btn w">إرسال للزبون</button><button type="button" class="btn sec w" data-a="shut">رجوع</button></form>`),
   pdf: () => pdfSheet(),
   pdfnow: async () => { cur.pdf = makePdf(cur.order); await A.pdfsend({ dataset: { v: 'wa' } }); },
   pdfsend: async e => {
     const o = cur.order, wa = e.dataset.v === 'wa', to = me.role === 'customer' ? '' : o.customer_phone.replace(/^0/, '966'), b64 = await cur.pdf, name = `mashaweer-order-${o.id}.pdf`;
-    if (me.role === 'shop' && wa) api(`orders/${o.id}/billed`, {}).then(() => route === 'order' && draw(true)).catch(() => {});
+    if (me.role === 'shop') api(`orders/${o.id}/billed`, {}).then(() => route === 'order' && draw(true)).catch(() => {});
     const link = () => window.open(`https://wa.me/${to}?text=${encodeURIComponent(pdfText(o))}`, '_blank');
     if (window.Native) {
       if (Native.share) Native.share(b64, o.id, wa, to);
@@ -387,7 +419,7 @@ const A = {
   problem: () => sheet(`<form class="stack" data-f="problem"><h2>وش المشكلة؟</h2><label class="f">توصل للإدارة والمحل والسائق<textarea class="in" name="reason" required maxlength="300" placeholder="ما وصلني الطلب، أو ناقص صنف"></textarea></label><button class="btn w">إرسال البلاغ</button><button type="button" class="btn sec w" data-a="shut">رجوع</button></form>`),
   act: async e => {
     const v = e.dataset.v, Q = { ask: ['تطلب إلغاء الطلب؟', 'المحل بدأ فيه، فلازم يوافق على الإلغاء.', 'طلب الإلغاء'], cancel: ['تلغي الطلب؟', 'ما تقدر ترجعه بعد الإلغاء.', 'إلغاء الطلب'], confirm: ['استلمت طلبك كامل؟', 'بعد التأكيد يكتمل الطلب وما تقدر ترسل بلاغًا عنه.', 'نعم، استلمته'], admin_done: ['تنهي الطلب كمكتمل؟', 'ينقفل البلاغ إن وُجد، ويوصل تنبيه للجميع.', 'إنهاء الطلب'], release: ['تعتذر عن المشوار؟', 'الزبون يختار سائقًا غيرك، وما يظهر لك مرة ثانية.', 'أعتذر'], admin_cancel: ['تلغي الطلب؟', 'يوصل تنبيه للزبون والمحل والسائق.', 'إلغاء الطلب'], unassign: ['تسحب الطلب من السائق؟', 'يرجع لبقية السائقين.', 'سحب'] }[v];
-    if (Q) ask(...Q, () => act(v, v === 'ask' ? { type: 'cancel' } : {}), !['confirm', 'admin_done'].includes(v)); else await act(v, v === 'accept' ? { seen: cur.order.total } : v === 'ask_ok' ? { type: cur.order.ask.type } : {});
+    if (Q) ask(...Q, () => act(v, v === 'ask' ? { type: 'cancel' } : {}), !['confirm', 'admin_done'].includes(v)); else await act(v, v === 'accept' ? { seen: cur.order.total } : v === 'ask_ok' ? { type: cur.order.ask.type } : v === 'ask_accept' ? { total: cur.order.ask.total } : {});
   },
   pw: () => sheet(`<form class="stack" data-f="pw"><h2>تغيير كلمة المرور</h2>${field('الحالية', 'old', '', 'type="password" dir="ltr" required')}${field('الجديدة', 'password', '', 'type="password" dir="ltr" minlength="6" required', '6 خانات أو أكثر')}<button class="btn w">حفظ</button><button type="button" class="btn sec w" data-a="shut">رجوع</button></form>`),
   delme: () => ask('تحذف حسابك؟', 'يُحذف اسمك وجوالك وعنوانك نهائيًا.', 'حذف الحساب', async () => { await api('me', null, 'DELETE'); signOut(); toast('انحذف حسابك'); }, 1),
@@ -402,10 +434,10 @@ const A = {
 };
 const F = {
   login: async b => { signIn(await api('login', b)); const a = me.role === 'customer' && cur.after; cur.after = null; go(a || (me.role === 'driver' ? 'choose' : start())); }, register: async b => { signIn(await api('register', b)); const a = cur.after; go('verify'); if (!a) cur.after = null; },
-  order: async (b, f) => { const w = !!f.dataset.w, r = await api('orders', { shop: cur.shop.id, written: w, items: w ? [] : Object.entries(cart.items).map(([id, qty]) => ({ id: +id, qty })), note: b.note, delivery: cur.shop.category !== 'carwash' && form.delivery, area: b.area, address: b.address, receiver: b.receiver, short: b.short, lat: form.lat, lng: form.lng }); if (!w) clearCart(); if (form.delivery && b.area) Object.assign(me, { area: b.area, address: b.address, lat: form.lat, lng: form.lng, short_address: (b.short || '').toUpperCase() }); watch(); history.replaceState(null, '', '#orders'); cur.offer = r.id; go('order/' + r.id); },
+  order: async (b, f) => { if (cur.shop.category !== 'carwash' && form.delivery && form.lat == null) { A.pickmap(); throw new Error('حدد مكان التوصيل على الخريطة أولًا'); } const w = !!f.dataset.w, r = await api('orders', { shop: cur.shop.id, written: w, items: w ? [] : Object.entries(cart.items).map(([id, qty]) => ({ id: +id, qty })), note: b.note, delivery: cur.shop.category !== 'carwash' && form.delivery, area: b.area, address: b.address, receiver: b.receiver, short: b.short, lat: form.lat, lng: form.lng }); if (!w) clearCart(); if (form.delivery && b.area) Object.assign(me, { area: b.area, address: b.address, lat: form.lat, lng: form.lng, short_address: (b.short || '').toUpperCase() }); watch(); history.replaceState(null, '', '#orders'); cur.offer = r.id; go('order/' + r.id); },
   verify: async b => { await api('verify', b); me.verified = true; toast('تأكد رقمك، شكرًا لك'); const a = cur.after; cur.after = null; go(a || 'home'); }, phone: async b => { await api('phone', b); me = await api('me'); shut(); toast('تعدّل الرقم'); draw(true); },
   me: async b => { me = await api('me', b); toast('انحفظت بياناتك'); }, pw: async b => { await api('me', b); shut(); toast('تغيرت كلمة المرور'); },
-  fee: async (b, f) => { await api(`orders/${f.dataset.id}/${f.dataset.act}`, b); shut(); watch(); go('order/' + f.dataset.id); }, quote: b => act('accept', b), reject: b => act('reject', b), askno: b => act('ask_no', b), editnote: async b => { await act('edit', b); toast('تعدّل طلبك'); }, problem: async b => { await act('problem', b); toast('وصل بلاغك للإدارة'); },
+  fee: async (b, f) => { await api(`orders/${f.dataset.id}/${f.dataset.act}`, b); shut(); watch(); go('order/' + f.dataset.id); }, quote: b => act('accept', b), reject: b => act('reject', b), askno: b => act('ask_no', b), editnote: async b => { const now = ['new', 'quoted'].includes(cur.order.status); await act(now ? 'edit' : 'ask', { ...b, type: 'note' }); toast(now ? 'تعدّل طلبك' : 'وصل تعديلك للمحل'); }, askprice: b => act('ask_price', { ...b, note: cur.order.ask.note }), problem: async b => { await act('problem', b); toast('وصل بلاغك للإدارة'); },
   prod: async (b, f) => { await api('products' + (f.dataset.id ? '/' + f.dataset.id : ''), { ...b, shop: cur.sid, image: form.image }); shut(); draw(true); },
   shop: async (b, f) => { await api('shops' + (f.dataset.id ? '/' + f.dataset.id : ''), { ...b, image: form.image, active: f.dataset.id ? !!b.active : true }); toast(f.dataset.id ? 'انحفظ التعديل' : 'انضاف المحل'); go('shops'); },
   driver: async b => { await api('drivers', b); shut(); toast('انضاف السائق'); draw(true); }, resetpw: async (b, f) => { await api('users/' + f.dataset.id, b); shut(); toast('تغيرت كلمة المرور'); },
@@ -420,7 +452,7 @@ document.addEventListener('submit', async e => {
   e.preventDefault(); const f = e.target, b = f.querySelector('.btn:not([type=button])'); if (b.disabled) return; b.disabled = true;
   try { await F[f.dataset.f](Object.fromEntries([...new FormData(f)].filter(([, v]) => typeof v === 'string')), f); } catch (x) { fail(x); if (x.code === 409) { shut(); draw(true); } } b.disabled = false;
 });
-document.addEventListener('input', e => { if (e.target.matches('[data-find]')) { const s = e.target.value.trim(); app.querySelectorAll('.wrap .card').forEach(c => c.hidden = !c.textContent.includes(s)); } });
+document.addEventListener('input', e => { if (e.target.matches('[data-efind]')) document.querySelectorAll('#emore .line').forEach(l => l.hidden = !l.dataset.n.includes(e.target.value.trim())); if (e.target.matches('[data-find]')) { const s = e.target.value.trim(); app.querySelectorAll('.wrap .card').forEach(c => c.hidden = !c.textContent.includes(s)); } });
 document.addEventListener('change', async e => {
   if (!e.target.matches('[data-photo]') || !e.target.files[0]) return;
   try { const u = URL.createObjectURL(e.target.files[0]), im = new Image(); im.src = u; await im.decode(); const k = Math.min(1, 700 / Math.max(im.width, im.height)), c = document.createElement('canvas'); c.width = Math.round(im.width * k); c.height = Math.round(im.height * k); const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.drawImage(im, 0, 0, c.width, c.height); form.image = c.toDataURL('image/jpeg', .78); URL.revokeObjectURL(u); $('#ph').innerHTML = `<img src="${form.image}" alt="">`; } catch { fail(new Error('ما قدرنا نقرأ الصورة')); }
