@@ -1,0 +1,420 @@
+// مشاوير الليث - السيرفر
+'use strict';
+const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto'), zlib = require('zlib');
+const { promisify } = require('util');
+const { Pool, types } = require('pg');
+types.setTypeParser(1700, parseFloat); // numeric -> number
+const scrypt = promisify(crypto.scrypt);
+const env = process.env;
+
+if (!env.DATABASE_URL) { console.error('ينقص المتغير DATABASE_URL (رابط قاعدة البيانات من Neon)'); process.exit(1); }
+const local = /@(localhost|127\.0\.0\.1)/.test(env.DATABASE_URL);
+const db = new Pool({ connectionString: env.DATABASE_URL, max: 5, idleTimeoutMillis: 10000, ssl: local ? false : true });
+db.on('error', e => console.error('db', e.message));
+const q = async (s, p) => (await db.query(s, p)).rows;
+const one = async (s, p) => (await q(s, p))[0];
+
+const SCHEMA = `
+create table if not exists users(id serial primary key, role text not null, name text not null, phone text unique not null, pass text not null,
+  area text default '', address text default '', active bool default true, online bool default false, created timestamptz default now());
+create table if not exists shops(id serial primary key, owner_id int unique references users(id), name text not null, category text not null, area text default '',
+  maps_url text default '', about text default '', hours text default '', image_id text, mode text default 'both', open bool default true, active bool default true, created timestamptz default now());
+create table if not exists products(id serial primary key, shop_id int not null references shops(id) on delete cascade, name text not null, price numeric(8,2) not null,
+  section text default '', image_id text, available bool default true);
+create table if not exists orders(id serial primary key, customer_id int not null references users(id), shop_id int not null references shops(id), driver_id int references users(id),
+  status text not null default 'new', delivery bool not null, items jsonb not null default '[]', note text default '', total numeric(9,2),
+  area text default '', address text default '', lat float8, lng float8, fee numeric(7,2), fee_status text, declined int[] default '{}', reason text default '',
+  history jsonb not null default '[]', created timestamptz default now(), updated timestamptz default now());
+create index if not exists orders_c on orders(customer_id); create index if not exists orders_s on orders(shop_id);
+create index if not exists orders_d on orders(driver_id); create index if not exists orders_st on orders(status);
+create index if not exists products_s on products(shop_id);
+create table if not exists sessions(hash text primary key, user_id int not null references users(id) on delete cascade, created timestamptz default now());
+create table if not exists images(id text primary key, data bytea not null);
+create table if not exists settings(key text primary key, value jsonb not null);
+insert into settings values('areas','["مدينة الليث"]') on conflict do nothing;
+`;
+
+const CATS = ['market', 'restaurant', 'cafe', 'laundry', 'carwash'];
+const DONE = ['done', 'rejected', 'cancelled'];
+const POOL = ['waiting', 'preparing', 'ready'];
+
+class Err extends Error { constructor(code, msg) { super(msg); this.code = code; } }
+const bad = (m, c = 400) => { throw new Err(c, m); };
+const latin = s => String(s ?? '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/٫/g, '.');
+const txt = (v, max, label, req) => { const s = String(v ?? '').trim().slice(0, max); if (req && !s) bad('اكتب ' + label); return s; };
+const phoneOf = v => {
+  let s = latin(v).replace(/\D/g, '').replace(/^00/, '').replace(/^966/, '');
+  if (s.length === 9) s = '0' + s;
+  if (!/^05\d{8}$/.test(s)) bad('رقم الجوال لازم يكون 10 أرقام ويبدأ بـ 05');
+  return s;
+};
+const money = (v, label) => { const n = Number(latin(v).trim() || NaN); if (!(n >= 0 && n <= 50000)) bad('اكتب ' + label + ' بالأرقام'); return Math.round(n * 100) / 100; };
+const passOf = v => { const s = latin(v); if (s.length < 6 || s.length > 100) bad('كلمة المرور لازم تكون 6 خانات أو أكثر'); return s; };
+const hashPass = async p => { const s = crypto.randomBytes(16); return s.toString('hex') + ':' + (await scrypt(p, s, 32)).toString('hex'); };
+const checkPass = async (p, h) => { const [s, k] = h.split(':'); return crypto.timingSafeEqual(await scrypt(p, Buffer.from(s, 'hex'), 32), Buffer.from(k, 'hex')); };
+const sha = s => crypto.createHash('sha256').update(s).digest('hex');
+
+// ---- ذاكرة مؤقتة: التنبيهات تُقرأ من الذاكرة حتى لا تبقى قاعدة البيانات شغالة طول الوقت
+let rev = Date.now(), lastEv = Date.now(), dummy;
+const events = new Map(), sess = new Map(), busy = new Map(), imgs = new Map();
+let imgBytes = 0;
+const touch = () => { rev++; busy.clear(); };
+const notify = (uid, title, body, order) => {
+  if (!uid) return;
+  lastEv = Math.max(lastEv + 1, Date.now());
+  const a = events.get(uid) || []; a.push({ id: lastEv, title, body, order }); if (a.length > 30) a.shift(); events.set(uid, a);
+};
+const dropSessions = async uid => { await q('delete from sessions where user_id=$1', [uid]); sess.clear(); };
+
+const hits = new Map();
+const limit = (key, max, mins) => {
+  const now = Date.now(), h = hits.get(key);
+  if (!h || h.until < now) { hits.set(key, { n: 1, until: now + mins * 6e4 }); return; }
+  if (++h.n > max) bad('محاولات كثيرة، انتظر شوي وجرب مرة ثانية', 429);
+};
+setInterval(() => { const n = Date.now(); for (const [k, h] of hits) if (h.until < n) hits.delete(k); }, 6e5).unref();
+
+async function login(user) {
+  const token = crypto.randomBytes(32).toString('hex');
+  await q('insert into sessions(hash,user_id) values($1,$2)', [sha(token), user.id]);
+  return { token, user: await me(user.id) };
+}
+async function me(id) {
+  const u = await one('select id,role,name,phone,area,address,online from users where id=$1', [id]);
+  if (u.role === 'shop') u.shop = await one('select * from shops where owner_id=$1', [id]);
+  return u;
+}
+async function auth(req) {
+  const t = (req.headers.authorization || '').replace(/^Bearer /, '');
+  if (!t) return null;
+  const h = sha(t);
+  if (sess.has(h)) return sess.get(h);
+  const u = await one(`select u.id,u.role,u.name,s.id as shop_id from sessions x join users u on u.id=x.user_id left join shops s on s.owner_id=u.id where x.hash=$1 and u.active`, [h]);
+  if (u) { u.hash = h; if (sess.size > 5000) sess.clear(); sess.set(h, u); }
+  return u || null;
+}
+
+// ---- الطلبات
+const OSEL = `select o.*, s.name shop_name, s.category, s.area shop_area, s.maps_url shop_maps, s.image_id shop_image, s.owner_id, su.phone shop_phone,
+  c.name customer_name, c.phone customer_phone, d.name driver_name, d.phone driver_phone
+  from orders o join shops s on s.id=o.shop_id join users su on su.id=s.owner_id join users c on c.id=o.customer_id left join users d on d.id=o.driver_id `;
+function view(o, u) {
+  const r = { ...o }; delete r.declined; delete r.owner_id;
+  if (u.role === 'driver' && o.driver_id !== u.id) for (const k of ['customer_name', 'customer_phone', 'address', 'lat', 'lng', 'driver_name', 'driver_phone', 'history', 'fee', 'fee_status']) delete r[k];
+  if (u.role === 'shop') for (const k of ['lat', 'lng', 'address']) delete r[k];
+  return r;
+}
+const canSee = (o, u) => u.role === 'admin' || (u.role === 'customer' && o.customer_id === u.id) || (u.role === 'shop' && o.shop_id === u.shop_id) ||
+  (u.role === 'driver' && (o.driver_id === u.id || inPool(o, u)));
+const inPool = (o, u) => o.delivery && !o.driver_id && POOL.includes(o.status) && !o.declined.includes(u.id);
+
+async function toDrivers(o) {
+  for (const d of await q(`select id from users where role='driver' and active and online and not (id = any($1))`, [o.declined || []]))
+    notify(d.id, 'مشوار جديد', `من ${o.shop_name} إلى ${o.area || 'الزبون'}`, o.id);
+}
+// تغيير الحالة بشرط أن الطلب ما تغيّر من شخص ثاني في نفس اللحظة
+async function move(o, set, cond = 'true', extra = []) {
+  const keys = Object.keys(set), vals = Object.values(set);
+  const log = set.status && set.status !== o.status ? JSON.stringify([{ s: set.status, t: new Date().toISOString() }]) : '[]';
+  const n = keys.length;
+  const row = await one(`update orders set ${keys.map((k, i) => `${k}=$${i + 1}`).join(',')}, updated=now(), history=history||$${n + 1}::jsonb
+    where id=$${n + 2} and status=$${n + 3} and ${cond.replace(/\?/g, () => '$' + (n + 4))} returning id`, [...vals, log, o.id, o.status, ...extra]);
+  if (!row) bad('الطلب تغيّر قبل لحظات، حدّث الصفحة', 409);
+  touch();
+}
+const ACTIONS = {
+  // الزبون
+  cancel: ['customer', async (o, u) => {
+    if (!['new', 'quoted'].includes(o.status)) bad('المحل بدأ في الطلب، تواصل معه للإلغاء');
+    await move(o, { status: 'cancelled', reason: 'ألغاه الزبون' }); notify(o.owner_id, 'أُلغي الطلب', `ألغى الزبون الطلب رقم ${o.id}`, o.id);
+  }],
+  approve: ['customer', async o => {
+    if (o.status !== 'quoted') bad('الطلب ليس بانتظار موافقتك');
+    await start(o); notify(o.owner_id, 'وافق الزبون على السعر', `الطلب رقم ${o.id}، ابدأ التجهيز`, o.id);
+  }],
+  fee_ok: ['customer', async (o, u, b) => {
+    if (o.fee_status !== 'offered' || Number(b.fee) !== o.fee) bad('السعر تغيّر، حدّث الصفحة', 409);
+    await move(o, { fee_status: 'agreed' }, `fee_status='offered' and driver_id=?`, [o.driver_id]);
+    notify(o.driver_id, 'وافق الزبون على أجرك', `${o.fee} ريال للطلب رقم ${o.id}`, o.id);
+  }],
+  fee_no: ['customer', async o => {
+    if (o.fee_status !== 'offered') bad('لا يوجد سعر معروض');
+    await move(o, { driver_id: null, fee: null, fee_status: null, declined: [...o.declined, o.driver_id] }, `fee_status='offered' and driver_id=?`, [o.driver_id]);
+    notify(o.driver_id, 'ما ناسب الزبون الأجر', `رجع الطلب رقم ${o.id} لبقية السائقين`, o.id);
+    o.declined.push(o.driver_id); await toDrivers(o);
+  }],
+  // المحل
+  accept: ['shop', async (o, u, b) => {
+    if (o.status !== 'new') bad('الطلب مقبول من قبل');
+    if (o.total == null) {
+      const total = money(b.total, 'المبلغ');
+      await move(o, { status: 'quoted', total }); notify(o.customer_id, 'وصلك سعر الطلب', `${o.shop_name}: ${total} ريال، وافق عشان يبدأ التجهيز`, o.id);
+    } else { await start(o); notify(o.customer_id, 'قُبل طلبك', `${o.shop_name} استلم الطلب رقم ${o.id}`, o.id); }
+  }],
+  reject: ['shop', async (o, u, b) => {
+    if (!['new', 'quoted'].includes(o.status)) bad('ما ينرفض الطلب بعد قبوله، تواصل مع الإدارة');
+    const reason = txt(b.reason, 200, 'السبب') || 'اعتذر المحل';
+    await move(o, { status: 'rejected', reason }); notify(o.customer_id, 'اعتذر المحل عن الطلب', `${o.shop_name}: ${reason}`, o.id);
+  }],
+  received: ['shop', async o => {
+    if (o.status !== 'collected') bad('الملابس ما وصلت بعد');
+    await move(o, { status: 'preparing' }); notify(o.customer_id, 'وصلت ملابسك المغسلة', o.shop_name, o.id);
+  }],
+  ready: ['shop', async o => {
+    if (o.status !== 'preparing') bad('الطلب ليس قيد التجهيز');
+    await move(o, { status: 'ready' }); notify(o.customer_id, 'طلبك جاهز', o.delivery ? 'بانتظار السائق يستلمه' : `تفضل عند ${o.shop_name}`, o.id);
+    notify(o.driver_id, 'الطلب جاهز للاستلام', `${o.shop_name}، الطلب رقم ${o.id}`, o.id);
+  }],
+  handover: ['shop', async o => {
+    if (o.delivery || o.status !== 'ready') bad('ما يمكن تسليمه الآن');
+    await move(o, { status: 'done' }); notify(o.customer_id, 'تم التسليم', `شكرًا لطلبك من ${o.shop_name}`, o.id);
+  }],
+  // السائق
+  claim: ['driver', async (o, u, b) => {
+    if (!inPool(o, u)) bad('سبقك سائق ثاني على هذا الطلب', 409);
+    const fee = money(b.fee, 'أجر التوصيل');
+    await move(o, { driver_id: u.id, fee, fee_status: 'offered' }, 'driver_id is null');
+    notify(o.customer_id, 'سائق جاهز لطلبك', `${u.name} طلب ${fee} ريال أجر التوصيل`, o.id);
+  }],
+  refee: ['driver', async (o, u, b) => {
+    if (o.driver_id !== u.id || o.fee_status !== 'offered') bad('ما يتغير الأجر بعد الموافقة');
+    const fee = money(b.fee, 'أجر التوصيل');
+    await move(o, { fee }, `fee_status='offered' and driver_id=?`, [u.id]); notify(o.customer_id, 'السائق عدّل الأجر', `${fee} ريال للطلب رقم ${o.id}`, o.id);
+  }],
+  release: ['driver', async (o, u) => {
+    if (o.driver_id !== u.id || !POOL.includes(o.status) || (o.category === 'laundry' && o.status !== 'waiting')) bad('ما يمكن الاعتذار الآن، تواصل مع الإدارة');
+    await move(o, { driver_id: null, fee: null, fee_status: null, declined: [...o.declined, u.id] }, 'driver_id=?', [u.id]);
+    notify(o.customer_id, 'اعتذر السائق', 'ندور لك سائق ثاني', o.id); o.declined.push(u.id); await toDrivers(o);
+  }],
+  collect: ['driver', async (o, u) => {
+    if (o.driver_id !== u.id || o.status !== 'waiting') bad('ما يمكن الآن');
+    if (o.fee_status !== 'agreed') bad('انتظر موافقة الزبون على الأجر');
+    await move(o, { status: 'collected' }); notify(o.owner_id, 'ملابس في الطريق', `السائق استلم ملابس الطلب رقم ${o.id}`, o.id); notify(o.customer_id, 'السائق استلم الملابس', `في الطريق إلى ${o.shop_name}`, o.id);
+  }],
+  pick: ['driver', async (o, u) => {
+    if (o.driver_id !== u.id || o.status !== 'ready') bad('الطلب ما جهز بعد');
+    if (o.fee_status !== 'agreed') bad('انتظر موافقة الزبون على الأجر');
+    await move(o, { status: 'onway' }); notify(o.customer_id, 'طلبك في الطريق', `${u.name} استلمه من ${o.shop_name}`, o.id); notify(o.owner_id, 'استلم السائق الطلب', `الطلب رقم ${o.id}`, o.id);
+  }],
+  deliver: ['driver', async (o, u) => {
+    if (o.driver_id !== u.id || o.status !== 'onway') bad('ما يمكن الآن');
+    await move(o, { status: 'done' }); notify(o.customer_id, 'وصل طلبك', 'بالعافية عليك', o.id); notify(o.owner_id, 'تم التوصيل', `الطلب رقم ${o.id}`, o.id);
+  }],
+  // الإدارة
+  admin_cancel: ['admin', async o => {
+    if (DONE.includes(o.status)) bad('الطلب منتهي');
+    await move(o, { status: 'cancelled', reason: 'ألغته الإدارة' }); for (const id of [o.customer_id, o.owner_id, o.driver_id]) notify(id, 'ألغت الإدارة الطلب', `الطلب رقم ${o.id}`, o.id);
+  }],
+  unassign: ['admin', async o => {
+    if (!o.driver_id || !POOL.includes(o.status)) bad('ما يمكن سحب السائق في هذه المرحلة');
+    await move(o, { driver_id: null, fee: null, fee_status: null, declined: [...o.declined, o.driver_id] }, 'driver_id=?', [o.driver_id]);
+    notify(o.driver_id, 'سحبت الإدارة الطلب', `الطلب رقم ${o.id}`, o.id); notify(o.customer_id, 'ندور لك سائق ثاني', `الطلب رقم ${o.id}`, o.id); o.declined.push(o.driver_id); await toDrivers(o);
+  }],
+};
+async function start(o) {
+  await move(o, { status: o.delivery && o.category === 'laundry' ? 'waiting' : 'preparing' });
+  if (o.delivery) await toDrivers(o);
+}
+
+const saveImage = async b64 => {
+  const m = /^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/.exec(b64 || ''); if (!m) bad('الصورة غير صالحة');
+  const d = Buffer.from(m[1], 'base64'); if (d.length > 400000 || d[0] !== 0xff || d[1] !== 0xd8) bad('الصورة كبيرة أو غير صالحة');
+  const id = crypto.randomBytes(9).toString('hex'); await q('insert into images values($1,$2)', [id, d]); return id;
+};
+const swapImage = async (b, old) => {
+  if (!b.image) return old;
+  const id = await saveImage(b.image); if (old) await q('delete from images where id=$1', [old]); return id;
+};
+const need = (u, ...roles) => { if (!u) bad('سجّل دخولك أولًا', 401); if (roles.length && !roles.includes(u.role)) bad('هذه الصفحة ليست لحسابك', 403); };
+const int = v => { const n = Number(v); if (!Number.isInteger(n) || n < 1 || n > 2147483647) bad('غير موجود', 404); return n; };
+// إنشاء حساب محل أو سائق: لو الرقم مسجل كزبون يتحول حسابه
+async function staff(c, role, b) {
+  const name = txt(b.person || b.name, 60, 'الاسم', true), phone = phoneOf(b.phone), pass = await hashPass(passOf(b.password));
+  const old = (await c.query('select id,role from users where phone=$1', [phone])).rows[0];
+  if (old && old.role !== 'customer') bad('هذا الجوال مسجل من قبل لمحل أو سائق أو إدارة');
+  if (old) { await c.query('delete from sessions where user_id=$1', [old.id]); await c.query('update users set role=$1,name=$2,pass=$3,active=true where id=$4', [role, name, pass, old.id]); sess.clear(); return old.id; }
+  return (await c.query('insert into users(role,name,phone,pass,area) values($1,$2,$3,$4,$5) returning id', [role, name, phone, pass, txt(b.area, 60)])).rows[0].id;
+}
+async function tx(f) { const c = await db.connect(); try { await c.query('begin'); const r = await f(c); await c.query('commit'); return r; } catch (e) { await c.query('rollback').catch(() => {}); throw e; } finally { c.release(); } }
+const safeUrl = v => { const s = txt(v, 500); if (s && !/^https:\/\/(maps\.app\.goo\.gl|goo\.gl|(www\.|maps\.)?google\.[a-z.]+)\//.test(s)) bad('الصق رابط الموقع من خرائط قوقل'); return s; };
+
+async function api(req, url, b) {
+  const u = await auth(req), M = req.method, p = url.pathname.slice(5).split('/'), k = M + ' ' + p[0], ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+
+  if (k === 'POST login') {
+    const phone = phoneOf(b.phone); limit('l' + ip + phone, 8, 10); limit('p' + phone, 30, 10);
+    const x = await one('select id,pass,active from users where phone=$1', [phone]);
+    const ok = await checkPass(latin(b.password).slice(0, 100), x ? x.pass : dummy);
+    if (!x || !ok) bad('رقم الجوال أو كلمة المرور غير صحيحة'); if (!x.active) bad('حسابك موقوف، تواصل مع الإدارة'); return login(x);
+  }
+  if (k === 'POST register') {
+    limit('r' + ip, 40, 60);
+    const name = txt(b.name, 60, 'اسمك', true), phone = phoneOf(b.phone), pass = await hashPass(passOf(b.password));
+    const x = await one('insert into users(role,name,phone,pass,area,address) values($1,$2,$3,$4,$5,$6) on conflict(phone) do nothing returning id', ['customer', name, phone, pass, txt(b.area, 60), txt(b.address, 300)]);
+    if (!x) bad('هذا الجوال مسجل من قبل، سجّل دخولك'); return login(x);
+  }
+  if (k === 'GET home') {
+    const [a, shops] = await Promise.all([one(`select value from settings where key='areas'`),
+      q(`select id,name,category,area,about,hours,image_id,mode,open from shops where active order by open desc, id`)]);
+    return { areas: a.value, shops };
+  }
+  if (k === 'GET shop') {
+    const s = await one(`select s.id,s.name,s.category,s.area,s.about,s.hours,s.image_id,s.mode,s.open,s.maps_url,u.phone from shops s join users u on u.id=s.owner_id where s.id=$1 and s.active`, [int(p[1])]);
+    if (!s) bad('المحل غير موجود', 404); s.products = s.mode === 'text' ? [] : await q('select id,name,price,section,image_id,available from products where shop_id=$1 order by section,id', [s.id]); return s;
+  }
+
+  need(u);
+  if (k === 'GET notify') {
+    const since = Number(url.searchParams.get('since') || 0);
+    if (!busy.has(u.id)) busy.set(u.id, u.role === 'customer' ? !!(await one(`select 1 from orders where customer_id=$1 and not status = any($2) limit 1`, [u.id, DONE]))
+      : u.role === 'driver' ? !!(await one(`select 1 from users where id=$1 and (online or exists(select 1 from orders where driver_id=$1 and not status = any($2)))`, [u.id, DONE]))
+      : u.role === 'shop' ? !!(await one(`select 1 from shops where owner_id=$1 and (open or exists(select 1 from orders where shop_id=shops.id and not status = any($2)))`, [u.id, DONE])) : false);
+    return { rev, last: lastEv, active: busy.get(u.id), events: since ? (events.get(u.id) || []).filter(e => e.id > since) : [] };
+  }
+  if (k === 'GET me') return me(u.id);
+  if (k === 'POST logout') { await q('delete from sessions where hash=$1', [u.hash]); sess.delete(u.hash); return {}; }
+  if (k === 'POST me') {
+    if (b.password) { limit('w' + u.id, 8, 10); const x = await one('select pass from users where id=$1', [u.id]); if (!await checkPass(latin(b.old), x.pass)) bad('كلمة المرور الحالية غير صحيحة');
+      await q('update users set pass=$1 where id=$2', [await hashPass(passOf(b.password)), u.id]); await q('delete from sessions where user_id=$1 and hash<>$2', [u.id, u.hash]); }
+    else await q('update users set name=$1,area=$2,address=$3 where id=$4', [txt(b.name, 60, 'اسمك', true), txt(b.area, 60), txt(b.address, 300), u.id]);
+    sess.clear(); return me(u.id);
+  }
+  if (k === 'DELETE me') {
+    need(u, 'customer'); if (await one('select 1 from orders where customer_id=$1 and not status = any($2)', [u.id, DONE])) bad('عندك طلب جاري، احذف الحساب بعد ما ينتهي');
+    await dropSessions(u.id); await q(`update orders set address='',lat=null,lng=null,note='' where customer_id=$1`, [u.id]);
+    await q(`update users set name='حساب محذوف',phone=$1,pass=$2,area='',address='',active=false where id=$3`, ['x' + u.id, dummy, u.id]); return {};
+  }
+  if (k === 'POST online') { need(u, 'driver'); await q('update users set online=$1 where id=$2', [!!b.online, u.id]); touch(); return me(u.id); }
+  if (k === 'POST open') { need(u, 'shop'); await q('update shops set open=$1 where owner_id=$2', [!!b.open, u.id]); touch(); return me(u.id); }
+
+  if (k === 'POST orders' && !p[1]) {
+    need(u, 'customer');
+    const s = await one('select * from shops where id=$1 and active', [int(b.shop)]);
+    if (!s) bad('المحل غير موجود', 404); if (!s.open) bad('المحل مغلق الآن');
+    if ((await one(`select count(*)::int n from orders where customer_id=$1 and status='new'`, [u.id])).n >= 5) bad('عندك طلبات كثيرة بانتظار الرد');
+    const note = txt(b.note, 1000), items = []; let total = 0;
+    if (Array.isArray(b.items) && b.items.length && s.mode !== 'text') {
+      if (b.items.length > 60) bad('السلة كبيرة جدًا');
+      for (const i of b.items) {
+        const n = Number(i.qty); if (!Number.isInteger(n) || n < 1 || n > 99) bad('الكمية غير صحيحة');
+        const pr = await one('select id,name,price from products where id=$1 and shop_id=$2 and available', [int(i.id), s.id]); if (!pr) bad('صنف في السلة لم يعد متوفرًا، حدّث السلة');
+        items.push({ ...pr, qty: n }); total += pr.price * n;
+      }
+    } else if (s.mode === 'items') bad('اختر صنفًا واحدًا على الأقل');
+    const written = b.written && s.mode !== 'items'; // طلب مكتوب: المحل يحدد المبلغ
+    if (!items.length && !note) bad('اكتب طلبك');
+    const priced = items.length && !written;
+    const delivery = s.category !== 'carwash' && !!b.delivery;
+    const area = txt(b.area, 60, 'الحي', delivery), address = txt(b.address, 300, 'وصف البيت', delivery);
+    const num = (v, m) => typeof v === 'number' && Math.abs(v) <= m ? v : null, lat = delivery ? num(b.lat, 90) : null, lng = delivery ? num(b.lng, 180) : null;
+    const o = await one(`insert into orders(customer_id,shop_id,delivery,items,note,total,area,address,lat,lng,history) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) returning id`,
+      [u.id, s.id, delivery, JSON.stringify(items), note, priced ? Math.round(total * 100) / 100 : null, delivery ? area : '', delivery ? address : '', lat, lng, JSON.stringify([{ s: 'new', t: new Date().toISOString() }])]);
+    if (delivery) await q('update users set area=$1,address=$2 where id=$3', [area, address, u.id]);
+    touch(); notify(s.owner_id, 'طلب جديد', `الطلب رقم ${o.id} من ${u.name}`, o.id); return o;
+  }
+  if (k === 'GET orders' && !p[1]) {
+    let w, a;
+    if (u.role === 'customer') [w, a] = ['o.customer_id=$1', [u.id]]; else if (u.role === 'shop') [w, a] = ['o.shop_id=$1', [u.shop_id]];
+    else if (u.role === 'driver') [w, a] = [`(o.driver_id=$1 or (o.delivery and o.driver_id is null and o.status = any('{${POOL}}') and not $1 = any(o.declined)))`, [u.id]]; else [w, a] = ['true', []];
+    return (await q(OSEL + `where ${w} order by o.id desc limit 150`, a)).map(o => view(o, u));
+  }
+  if (p[0] === 'orders' && p[1]) {
+    const get = async () => { const o = await one(OSEL + 'where o.id=$1', [int(p[1])]); return o; };
+    const o = await get(); if (!o || !canSee(o, u)) bad('الطلب غير موجود أو أخذه سائق ثاني', 404);
+    if (M === 'POST') { const act = Object.hasOwn(ACTIONS, p[2] || '') && ACTIONS[p[2]]; if (!act) bad('غير معروف', 404); need(u, act[0]); await act[1](o, u, b); const n = await get(); return canSee(n, u) ? view(n, u) : { gone: true }; }
+    return view(o, u);
+  }
+
+  // المحل والإدارة: الأصناف
+  if (p[0] === 'products') {
+    need(u, 'shop', 'admin');
+    const sid = u.role === 'shop' ? u.shop_id : int(url.searchParams.get('shop') || b.shop);
+    if (M === 'GET') return q('select * from products where shop_id=$1 order by section,id', [sid]);
+    const old = p[1] ? await one('select * from products where id=$1 and shop_id=$2', [int(p[1]), sid]) : null; if (p[1] && !old) bad('الصنف غير موجود', 404);
+    if (M === 'DELETE') { await q('delete from products where id=$1', [old.id]); if (old.image_id) await q('delete from images where id=$1', [old.image_id]); return {}; }
+    if ('toggle' in b) { await q('update products set available=not available where id=$1', [old.id]); return {}; }
+    if (!old && (await one('select count(*)::int n from products where shop_id=$1', [sid])).n >= 500) bad('وصلت الحد الأعلى للأصناف');
+    const v = [txt(b.name, 80, 'اسم الصنف', true), money(b.price, 'السعر'), txt(b.section, 40), await swapImage(b, old?.image_id || null)];
+    if (old) await q('update products set name=$1,price=$2,section=$3,image_id=$4 where id=$5', [...v, old.id]); else await q('insert into products(name,price,section,image_id,shop_id) values($1,$2,$3,$4,$5)', [...v, sid]);
+    return {};
+  }
+
+  // الإدارة
+  need(u, 'admin');
+  if (k === 'GET stats') return one(`select (select count(*)::int from orders where (created at time zone 'Asia/Riyadh')::date=(now() at time zone 'Asia/Riyadh')::date) today,
+    (select count(*)::int from orders where not status = any($1)) running, (select count(*)::int from shops where active) shops,
+    (select count(*)::int from users where role='driver' and active) drivers, (select count(*)::int from users where role='driver' and active and online) online, (select count(*)::int from users where role='customer' and active) customers`, [DONE]);
+  if (k === 'GET shops') return q('select s.*,u.phone,u.name person from shops s join users u on u.id=s.owner_id order by s.id desc');
+  if (k === 'POST shops') {
+    if (!CATS.includes(b.category)) bad('اختر نوع المحل'); if (!['items', 'text', 'both'].includes(b.mode)) bad('اختر طريقة الطلب');
+    const v = [txt(b.name, 80, 'اسم المحل', true), b.category, txt(b.area, 60), safeUrl(b.maps_url), txt(b.about, 200), txt(b.hours, 80), b.mode];
+    if (p[1]) {
+      const s = await one('select * from shops where id=$1', [int(p[1])]); if (!s) bad('المحل غير موجود', 404);
+      const phone = phoneOf(b.phone); if (await one('select 1 from users where phone=$1 and id<>$2', [phone, s.owner_id])) bad('هذا الجوال مسجل لحساب ثاني');
+      const pw = b.password ? await hashPass(passOf(b.password)) : null;
+      await q('update shops set name=$1,category=$2,area=$3,maps_url=$4,about=$5,hours=$6,mode=$7,image_id=$8,active=$9 where id=$10', [...v, await swapImage(b, s.image_id), b.active !== false, s.id]);
+      await q('update users set phone=$1,name=$2,active=$3,pass=coalesce($4,pass) where id=$5', [phone, txt(b.person || b.name, 60), b.active !== false, pw, s.owner_id]);
+      if (pw || b.active === false) await dropSessions(s.owner_id); sess.clear(); touch(); return { id: s.id };
+    }
+    const img = await swapImage(b, null);
+    const r = await tx(async c => { const uid = await staff(c, 'shop', b); return (await c.query('insert into shops(name,category,area,maps_url,about,hours,mode,image_id,owner_id) values($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id', [...v, img, uid])).rows[0]; });
+    touch(); return r;
+  }
+  if (k === 'GET users') return q(`select u.id,u.role,u.name,u.phone,u.area,u.active,u.online,(select count(*)::int from orders o where (o.customer_id=u.id or o.driver_id=u.id) and o.status='done') done
+    from users u where role=$1 and phone not like 'x%' order by id desc limit 500`, [url.searchParams.get('role') === 'driver' ? 'driver' : 'customer']);
+  if (k === 'POST drivers') { const id = await tx(c => staff(c, 'driver', b)); return { id }; }
+  if (k === 'POST users') {
+    const x = await one(`select * from users where id=$1 and role in ('driver','customer')`, [int(p[1])]); if (!x) bad('الحساب غير موجود', 404);
+    if (b.password) await q('update users set pass=$1 where id=$2', [await hashPass(passOf(b.password)), x.id]);
+    if ('active' in b) await q('update users set active=$1,online=false where id=$2', [!!b.active, x.id]);
+    await dropSessions(x.id); touch(); return {};
+  }
+  if (k === 'POST areas') {
+    const a = [...new Set((Array.isArray(b.areas) ? b.areas : []).map(x => txt(x, 60)).filter(Boolean))].slice(0, 100); if (!a.length) bad('اكتب حيًا واحدًا على الأقل');
+    await q(`update settings set value=$1 where key='areas'`, [JSON.stringify(a)]); return a;
+  }
+  bad('غير موجود', 404);
+}
+
+// ---- الملفات
+const FILES = {};
+for (const [f, t] of Object.entries({ 'index.html': 'text/html; charset=utf-8', 'app.js': 'text/javascript; charset=utf-8', 'icons.js': 'text/javascript; charset=utf-8', 'style.css': 'text/css; charset=utf-8', 'font-ar.woff2': 'font/woff2', 'font-lat.woff2': 'font/woff2', 'icon.png': 'image/png', 'manifest.json': 'application/manifest+json' })) {
+  const d = fs.readFileSync(path.join(__dirname, f)); FILES['/' + (f === 'index.html' ? '' : f)] = { d, t, tag: '"' + sha(d).slice(0, 16) + '"', gz: /text|json/.test(t) ? zlib.gzipSync(d) : null };
+}
+const HEAD = { 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy': "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" };
+const body = req => new Promise((ok, no) => { let n = 0; const c = []; req.on('data', d => { n += d.length; if (n > 700000) { no(new Err(413, 'الملف كبير')); req.destroy(); } else c.push(d); }); req.on('end', () => { try { const j = c.length ? JSON.parse(Buffer.concat(c)) : {}; ok(j && typeof j === 'object' ? j : {}); } catch { no(new Err(400, 'بيانات غير صالحة')); } }); req.on('error', no); });
+
+http.createServer(async (req, res) => {
+  const send = (code, d, h) => { res.writeHead(code, { ...HEAD, ...h }); res.end(d); };
+  try {
+    const url = new URL(req.url, 'http://x');
+    if (url.pathname === '/health') return send(200, 'ok');
+    if (url.pathname.startsWith('/api/')) {
+      const b = req.method === 'POST' || req.method === 'DELETE' ? await body(req) : {};
+      const s = Buffer.from(JSON.stringify(await api(req, url, b) ?? {})), gz = s.length > 1500 && /gzip/.test(req.headers['accept-encoding'] || '');
+      return send(200, gz ? zlib.gzipSync(s) : s, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...(gz && { 'Content-Encoding': 'gzip' }) });
+    }
+    const im = /^\/img\/([0-9a-f]{18})$/.exec(url.pathname);
+    if (im) {
+      let d = imgs.get(im[1]);
+      if (!d) { d = (await one('select data from images where id=$1', [im[1]]))?.data; if (!d) return send(404, ''); if (imgBytes > 6e7) { imgs.clear(); imgBytes = 0; } imgs.set(im[1], d); imgBytes += d.length; }
+      return send(200, d, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'public, max-age=31536000, immutable' });
+    }
+    const f = Object.hasOwn(FILES, url.pathname) && FILES[url.pathname]; if (!f) return send(404, 'غير موجود', { 'Content-Type': 'text/plain; charset=utf-8' });
+    if (req.headers['if-none-match'] === f.tag) return send(304, '');
+    const gz = f.gz && /gzip/.test(req.headers['accept-encoding'] || '');
+    send(200, gz ? f.gz : f.d, { 'Content-Type': f.t, ETag: f.tag, 'Cache-Control': 'no-cache', ...(gz && { 'Content-Encoding': 'gzip' }) });
+  } catch (e) {
+    if (!(e instanceof Err)) console.error(e);
+    if (!res.headersSent) send(e instanceof Err ? e.code : 500, JSON.stringify({ error: e instanceof Err ? e.message : 'حصل خطأ في السيرفر، جرب مرة ثانية' }), { 'Content-Type': 'application/json; charset=utf-8' });
+  }
+}).listen(env.PORT || 3000, async () => {
+  try {
+    dummy = await hashPass(crypto.randomBytes(12).toString('hex'));
+    await db.query(SCHEMA);
+    if (env.ADMIN_PHONE && env.ADMIN_PASSWORD) await q(`insert into users(role,name,phone,pass) values('admin','الإدارة',$1,$2) on conflict(phone) do update set role='admin',pass=$2,active=true`, [phoneOf(env.ADMIN_PHONE), await hashPass(passOf(env.ADMIN_PASSWORD))]);
+    else console.warn('ضع ADMIN_PHONE و ADMIN_PASSWORD لإنشاء حساب الإدارة');
+    console.log('مشاوير الليث شغال');
+  } catch (e) { console.error('تعذر التشغيل:', e.message); process.exit(1); }
+});
