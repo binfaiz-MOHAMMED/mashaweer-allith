@@ -30,6 +30,7 @@ alter table orders add column if not exists ask jsonb;
 alter table orders add column if not exists receiver text not null default '';
 alter table users add column if not exists verified bool not null default false;
 alter table users add column if not exists lat float8; alter table users add column if not exists lng float8; alter table users add column if not exists short_address text not null default '';
+alter table orders add column if not exists bill_sent timestamptz;
 alter table orders add column if not exists short_address text not null default '';
 create table if not exists codes(user_id int primary key references users(id) on delete cascade, code text not null, expires timestamptz not null, tries int not null default 0, sent bool not null default false, auto bool not null default false, created timestamptz default now());
 create table if not exists offers(order_id int not null references orders(id) on delete cascade, driver_id int not null references users(id) on delete cascade, fee numeric(7,2) not null, created timestamptz default now(), primary key(order_id,driver_id));
@@ -192,7 +193,7 @@ const ACTIONS = {
       await move(o, { status: 'cancelled', reason: 'ألغاه الزبون بموافقة المحل', ask: null }, 'ask is not null');
       notify(o.customer_id, 'أُلغي طلبك', `وافق ${o.shop_name} على الإلغاء`, o.id); notify(o.driver_id, 'أُلغي الطلب', `الطلب رقم ${o.id} من ${o.shop_name}، لا تتحرك له`, o.id);
     } else {
-      await move(o, { items: JSON.stringify(o.ask.items), total: o.ask.total, ask: null }, 'ask is not null');
+      await move(o, { items: JSON.stringify(o.ask.items), total: o.ask.total, ask: null, bill_sent: null }, 'ask is not null');
       notify(o.customer_id, 'تعدّل طلبك', `حُذف ${o.ask.text}، والمبلغ صار ${o.ask.total} ريال`, o.id); notify(o.driver_id, 'تعدّل الطلب', `الطلب رقم ${o.id}، قيمته صارت ${o.ask.total} ريال`, o.id);
     }
   }],
@@ -244,9 +245,11 @@ const ACTIONS = {
   }],
   ready: ['shop', async o => {
     if (o.status !== 'preparing') bad('الطلب ليس قيد التجهيز'); if (pending(o)) bad('رد على طلب الزبون أولًا');
-    await move(o, { status: 'ready' }); notify(o.customer_id, 'طلبك جاهز', o.delivery ? 'بانتظار السائق يستلمه' : `تفضل عند ${o.shop_name}`, o.id);
+    await move(o, { status: 'ready' }); notify(o.customer_id, 'طلبك جاهز', (o.delivery ? 'بانتظار السائق يستلمه' : `تفضل عند ${o.shop_name}`) + `. قيمته ${o.total} ريال، وملف PDF داخل صفحة الطلب`, o.id);
     notify(o.driver_id, 'الطلب جاهز للاستلام', `${o.shop_name}، الطلب رقم ${o.id}`, o.id);
   }],
+  // المحل فتح واتساب لإرسال ملف الطلب للزبون
+  billed: ['shop', async o => { if (o.total == null) bad('حدد مبلغ الطلب أولًا'); await q('update orders set bill_sent=now() where id=$1', [o.id]); touch(); }],
   handover: ['shop', async o => {
     if (o.delivery || o.status !== 'ready') bad('ما يمكن تسليمه الآن'); if (pending(o)) bad('رد على طلب الزبون أولًا');
     await move(o, { status: 'delivered' }); notify(o.customer_id, 'أكّد استلام طلبك', `${o.shop_name} يقول إنه سلّمك الطلب`, o.id);

@@ -89,6 +89,10 @@ const newMap = (el, lat, lng, z, live) => { const m = L.map(el, { zoomControl: l
 async function mountMaps() { const all = [...document.querySelectorAll('.map[data-lat]:not([data-on])')]; if (!all.length) return; try { await leaflet(); } catch { return; } for (const el of all) { if (!el.isConnected || el.dataset.on) continue; el.dataset.on = 1; newMap(el, +el.dataset.lat, +el.dataset.lng, 16, false); } }
 const mapView = (lat, lng) => `<div class="mapwrap"><div class="map" data-lat="${lat}" data-lng="${lng}" role="img" aria-label="موقع التوصيل على الخريطة"></div><span class="pinfix">${PIN}</span></div>`;
 const spot = () => form.lat != null ? `${mapView(form.lat, form.lng)}<button type="button" class="btn sec w" style="margin-top:10px" data-a="pickmap">${I('edit')}تغيير المكان</button>` : `<button type="button" class="btn sec w" data-a="pickmap">${I('pin')}حدد المكان على الخريطة</button>`;
+// خطوة المحل قبل تسليم الطلب: ملف الأصناف والأسعار على واتساب الزبون
+const billCard = o => me.role !== 'shop' || o.total == null || !['ready', 'onway'].includes(o.status) ? '' : o.bill_sent
+  ? `<div class="card row"><span class="tag ok">تم</span><span class="sp">فتحت واتساب لإرسال ملف الطلب للزبون</span><button class="btn sec sm" data-a="pdf">أعد الإرسال</button></div>`
+  : `<div class="card note"><h2>أرسل ملف الطلب للزبون</h2><p>ملف PDF بالأصناف والأسعار، أرسله قبل ما تسلّم الطلب${o.delivery ? ' للسائق' : ''}.</p><button class="btn w" style="background:#1B7A4B;margin-top:12px" data-a="pdfnow">${I('chat')}أرسله على واتساب الزبون</button></div>`;
 const flow = o => !o.delivery ? ['new', 'preparing', 'ready', 'delivered', 'done'] : o.category === 'laundry' ? ['new', 'waiting', 'collected', 'preparing', 'ready', 'onway', 'delivered', 'done'] : ['new', 'preparing', 'ready', 'onway', 'delivered', 'done'];
 // رحلة الطلب: السنبوك يبحر من المحل إلى البيت
 const voyage = o => { if (['rejected', 'cancelled'].includes(o.status)) return ''; const l = flow(o), i = o.status === 'quoted' ? .5 : l.indexOf(o.status), p = Math.round(i / (l.length - 1) * 100); return `<span class="voy" role="img" aria-label="${esc(ST[o.status][0])}">${I('store')}<span class="sail" style="--p:${p}%"><i></i><b></b>${P('boat')}</span>${I(o.delivery ? 'home' : 'check')}</span>`; };
@@ -164,7 +168,7 @@ const V = {
     const o = cur.order = got, r = me.role, own = r !== 'driver' || o.driver_name;
     const call = (t, n, p) => p ? `<div class="line" style="align-items:center"><div class="sp"><span class="mut">${t}</span><h3>${esc(n)}</h3></div><a class="ib call" href="tel:${p}" aria-label="اتصال">${I('phone')}</a><a class="ib call" target="_blank" href="https://wa.me/${p.replace(/^0/, '966')}?text=${encodeURIComponent('بخصوص الطلب رقم ' + o.id + ' في مشاوير الليث')}" aria-label="واتساب">${I('chat')}</a></div>` : '';
     const map = o.lat != null ? `https://www.google.com/maps/search/?api=1&query=${o.lat},${o.lng}` : '';
-    return bar('الطلب رقم ' + o.id) + `<div class="wrap stack">${nowCard(o).replace('<div class="now">', '<div class="now">' + voyage(o))}${askCard(o)}${offersCard(o)}
+    return bar('الطلب رقم ' + o.id) + `<div class="wrap stack">${nowCard(o).replace('<div class="now">', '<div class="now">' + voyage(o))}${billCard(o)}${askCard(o)}${offersCard(o)}
       <div class="card bill"><h2>فاتورة الطلب</h2>${o.items.map(i => `<div class="line"><b class="num">${i.qty}×</b><span class="sp">${esc(i.name)}</span>${sar(i.price * i.qty)}</div>`).join('')}${o.note ? `<div class="line" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(o.note)}</div>` : ''}
         <div class="line"><span class="sp">${esc(o.shop_name)}</span>${o.total == null ? '<span class="mut">بانتظار تسعير المحل</span>' : sar(o.total)}</div>${o.fee != null ? `<div class="line"><span class="sp">أجر السائق</span>${sar(o.fee)}</div>` : ''}
         ${o.total != null && (o.fee_status === 'agreed' || !o.delivery) ? `<div class="line tot"><b class="sp">الإجمالي نقدًا</b>${sar(o.total + (o.fee || 0))}</div>` : ''}${o.total != null && r !== 'driver' ? `<button class="btn sec w" style="margin-top:12px" data-a="pdf">${I('orders')}${r === 'customer' ? 'ملف PDF للطلب' : 'أرسل PDF للزبون'}</button>` : ''}</div>
@@ -190,7 +194,7 @@ const V = {
     <button class="card row" data-a="pw">${I('gear')}<span class="sp">تغيير كلمة المرور</span>${I('go')}</button><button class="card row" data-go="about">${I('info')}<span class="sp">عن التطبيق</span>${I('go')}</button><button class="card row" data-a="logout">${I('out')}<span class="sp">تسجيل الخروج</span></button>
     ${me.role === 'customer' && !me.as ? '<button class="card row" style="color:var(--bad)" data-a="delme">' + I('trash') + '<span class="sp">حذف حسابي</span></button>' : ''}</div>`;
   },
-  async about() { return scene(`<button class="ib" data-a="back" aria-label="رجوع">${I('back')}</button><h1>مشاوير الليث</h1><p>محلات المحافظة وسائقوها في مكان واحد</p>`, 'tall') + `<div class="wrap stack"><div class="card"><div class="line"><span class="sp mut">إعداد</span><b>محمد فايز المهداوي</b></div><div class="line"><span class="sp mut">للتواصل</span><a href="mailto:binfaiz@gmail.com">binfaiz@gmail.com</a></div><div class="line"><span class="sp mut">الإصدار</span><span class="num">1.5</span></div></div></div>`; },
+  async about() { return scene(`<button class="ib" data-a="back" aria-label="رجوع">${I('back')}</button><h1>مشاوير الليث</h1><p>محلات المحافظة وسائقوها في مكان واحد</p>`, 'tall') + `<div class="wrap stack"><div class="card"><div class="line"><span class="sp mut">إعداد</span><b>محمد فايز المهداوي</b></div><div class="line"><span class="sp mut">للتواصل</span><a href="mailto:binfaiz@gmail.com">binfaiz@gmail.com</a></div><div class="line"><span class="sp mut">الإصدار</span><span class="num">1.6</span></div></div></div>`; },
   // المحل
   async products(id) {
     const sid = me?.role === 'shop' ? me.shop.id : id; if (!sid) return go(start());
@@ -258,7 +262,7 @@ function nowCard(o) {
     if (s === 'quoted') return C('بانتظار موافقة الزبون', 'لا تبدأ إلا بعد ما يوافق على المبلغ.');
     if (s === 'waiting') return C('السائق يجيب الملابس', o.driver_name ? esc(o.driver_name) + ' ماسك الطلب.' : 'بانتظار سائق يأخذ المشوار.');
     if (s === 'collected') return C('الملابس في الطريق لك', '', B('received', 'وصلتني الملابس'));
-    if (s === 'preparing') return C('جهّز الطلب', '', B('ready', 'الطلب جاهز'));
+    if (s === 'preparing') return C('جهّز الطلب', '', B('ready', 'الطلب جاهز، أرسل ملفه للزبون'));
     if (s === 'ready') return o.delivery ? C('بانتظار السائق', o.driver_name ? esc(o.driver_name) + ' يستلمه منك.' : 'ما أخذه سائق للحين.') : C('بانتظار الزبون', '', B('handover', 'سلّمته للزبون'));
     return C('مع السائق', esc(o.driver_name) + ' يوصله للزبون.');
   }
@@ -313,12 +317,12 @@ async function makePdf(o) {
 const pdfText = o => `مشاوير الليث، الطلب رقم ${o.id} من ${o.shop_name}\n${o.items.map(i => `${i.qty}× ${i.name}: ${Math.round(i.price * i.qty * 100) / 100} ريال`).join('\n') || o.note}\nقيمة الطلب: ${o.total} ريال${o.fee_status === 'agreed' ? `\nأجر التوصيل: ${o.fee} ريال\nالإجمالي: ${o.total + o.fee} ريال` : ''}`;
 const pdfSheet = fresh => {
   const o = cur.order, mine = me.role === 'customer'; cur.pdf = makePdf(o); cur.pdf.catch(() => {});
-  sheet(`<div style="text-align:center"><span class="isle" style="width:112px;height:112px;margin-bottom:8px">${P('bag')}</span><h2>${fresh ? 'وصل طلبك للمحل' : 'ملخص الطلب PDF'}</h2><p class="mut">${mine ? 'جهزنا لك ملف PDF بأصنافك وأسعارها.' : `ملف PDF بأصناف ${esc(o.customer_name)} وأسعارها.`}</p></div><button class="btn w" style="background:#1B7A4B" data-a="pdfsend" data-v="wa">${I('chat')}${mine ? 'أرسله على واتساب' : 'أرسله لواتساب الزبون'}</button><button class="btn sec w" data-a="pdfsend" data-v="any">${window.Native || navigator.share ? 'مشاركة أو حفظ' : 'تنزيل الملف'}</button><button class="btn sec w" data-a="shut">إغلاق</button>`);
+  sheet(`<div style="text-align:center"><span class="isle" style="width:112px;height:112px;margin-bottom:8px">${P('bag')}</span><h2>${fresh ? 'وصل طلبك للمحل' : me.role === 'shop' ? 'أرسل ملف الطلب للزبون' : 'ملخص الطلب PDF'}</h2><p class="mut">${mine ? 'جهزنا لك ملف PDF بأصنافك وأسعارها.' : `ملف PDF بأصناف ${esc(o.customer_name)} وأسعارها${me.role === 'shop' && o.status === 'ready' ? '، أرسله قبل ما تسلّم الطلب' : ''}.`}</p></div><button class="btn w" style="background:#1B7A4B" data-a="pdfsend" data-v="wa">${I('chat')}${mine ? 'أرسله على واتساب' : 'أرسله لواتساب الزبون'}</button><button class="btn sec w" data-a="pdfsend" data-v="any">${window.Native || navigator.share ? 'مشاركة أو حفظ' : 'تنزيل الملف'}</button><button class="btn sec w" data-a="shut">إغلاق</button>`);
 };
 
 // ---- الأوامر
 const feeSheet = (id, act, v = '') => sheet(`<form class="stack" data-f="fee" data-id="${id}" data-act="${act}"><h2>كم أجر التوصيل؟</h2>${field('المبلغ بالريال', 'fee', v, 'inputmode="decimal" required')}<p class="mut">يوصل عرضك للزبون مع عروض بقية السائقين، وهو يختار.</p><button class="btn w">إرسال للزبون</button><button type="button" class="btn sec w" data-a="shut">رجوع</button></form>`);
-const act = async (v, b = {}) => { const o = await api(`orders/${cur.order.id}/${v}`, b); shut(); watch(); if (v === 'approve') cur.offer = o.id; if (o.gone) go(start()); else draw(true); };
+const act = async (v, b = {}) => { const o = await api(`orders/${cur.order.id}/${v}`, b); shut(); watch(); if (v === 'approve' || (v === 'ready' && !o.bill_sent)) cur.offer = o.id; if (o.gone) go(start()); else draw(true); };
 const A = {
   back: () => window.appBack(), shut, yes: async () => { const f = yes; shut(); await f(); }, logout: async () => { try { await api('logout', {}); } catch {} signOut(); },
   q: async e => {
@@ -366,8 +370,10 @@ const A = {
   },
   editsend: async () => { const o = cur.order, now = ['new', 'quoted'].includes(o.status), items = Object.entries(form.edit).filter(([, q]) => q).map(([id, qty]) => ({ id: +id, qty })); await act(now ? 'edit' : 'ask', { type: 'items', items }); toast(now ? 'تعدّل طلبك' : 'وصل طلبك للمحل'); },
   pdf: () => pdfSheet(),
+  pdfnow: async () => { cur.pdf = makePdf(cur.order); await A.pdfsend({ dataset: { v: 'wa' } }); },
   pdfsend: async e => {
     const o = cur.order, wa = e.dataset.v === 'wa', to = me.role === 'customer' ? '' : o.customer_phone.replace(/^0/, '966'), b64 = await cur.pdf, name = `mashaweer-order-${o.id}.pdf`;
+    if (me.role === 'shop' && wa) api(`orders/${o.id}/billed`, {}).then(() => route === 'order' && draw(true)).catch(() => {});
     const link = () => window.open(`https://wa.me/${to}?text=${encodeURIComponent(pdfText(o))}`, '_blank');
     if (window.Native) {
       if (Native.share) Native.share(b64, o.id, wa, to);
