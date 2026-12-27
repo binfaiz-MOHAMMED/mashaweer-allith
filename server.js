@@ -529,6 +529,7 @@ async function api(req, url, b) {
   if (p[0] === 'orders' && p[1]) {
     const get = async () => { const o = await one(OSEL + 'where o.id=$1', [int(p[1])]); return o; };
     const o = await get(); if (!o || !canSee(o, u)) bad('الطلب غير موجود أو أخذه سائق ثاني', 404);
+    if (M === 'DELETE') { need(u, 'admin'); await q('delete from orders where id=$1', [o.id]); live.delete(o.id); for (const [k, a] of events) events.set(k, a.filter(e => e.order !== o.id)); touch(); return {}; }
     if (M === 'POST') { const act = Object.hasOwn(ACTIONS, p[2] || '') && ACTIONS[p[2]]; if (!act) bad('غير معروف', 404); need(u, act[0]); await act[1](o, u, b); const n = await get(); return canSee(n, u) ? view(n, u) : { gone: true }; }
     return view(o, u);
   }
@@ -570,6 +571,11 @@ async function api(req, url, b) {
   }
   if (k === 'GET users') return q(`select u.id,u.role,u.name,u.phone,u.area,u.active,u.online,u.verified,c.code,c.sent code_sent,c.auto code_auto,(select count(*)::int from orders o where (case when u.role='driver' then o.driver_id else o.customer_id end)=u.id and o.status='done') done
     from users u left join codes c on c.user_id=u.id and c.expires>now() and not u.verified where role=$1 and phone not like 'x%' order by id desc limit 500`, [url.searchParams.get('role') === 'driver' ? 'driver' : 'customer']);
+  // حذف كل الطلبات أثناء التجارب: يبقى المحلات والأصناف والسائقون والزبائن
+  if (k === 'POST wipe') {
+    limit('x' + u.id, 8, 10); const x = await one('select pass from users where id=$1', [u.id]); if (!await checkPass(latin(b.password).slice(0, 100), x.pass)) bad('كلمة المرور غير صحيحة');
+    const n = (await one('select count(*)::int n from orders')).n; await q('truncate orders restart identity cascade'); live.clear(); events.clear(); touch(); return { n };
+  }
   if (k === 'POST codesent') { const x = await one('update codes set sent=true where user_id=$1 returning user_id', [int(p[1])]); if (!x) bad('الزبون أكّد رقمه أو انتهى الكود', 409); touch(); notify(x.user_id, 'وصلك كود التأكيد', 'افتح واتساب وانسخ الكود من رسالة الإدارة'); return {}; }
   if (k === 'POST drivers') { const id = await tx(c => staff(c, 'driver', b)); return { id }; }
   if (k === 'POST users') {
