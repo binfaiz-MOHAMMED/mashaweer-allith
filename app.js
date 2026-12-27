@@ -88,6 +88,35 @@ const offersCard = o => {
 const PIN = '<svg viewBox="0 0 32 42" width="38" height="50" aria-hidden="true"><path d="M16 41C16 41 30 26 30 15A14 14 0 0 0 2 15C2 26 16 41 16 41z" fill="#C4421B" stroke="#fff" stroke-width="2"/><circle cx="16" cy="15" r="5.500" fill="#fff"/></svg>';
 let lf; const leaflet = () => lf ||= new Promise((ok, no) => { const c = document.createElement('link'); c.rel = 'stylesheet'; c.href = '/leaflet.css'; const s = document.createElement('script'); s.src = '/leaflet.js'; s.onload = ok; s.onerror = () => { lf = null; no(new Error('ما قدرنا نفتح الخريطة، تأكد من الإنترنت')); }; document.head.append(c, s); });
 const newMap = (el, lat, lng, z, live) => { const m = L.map(el, { zoomControl: live, attributionControl: true, dragging: live, touchZoom: live, scrollWheelZoom: live, doubleClickZoom: live, boxZoom: false, keyboard: live }).setView([lat, lng], z); m.attributionControl.setPrefix(false); L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a>' }).addTo(m); setTimeout(() => el.isConnected && m.invalidateSize(), 250); return m; };
+// ---- تتبع السائق على الخريطة
+const ago = ms => { const s = Math.max(0, Math.round(ms / 1000)); return s < 50 ? 'الآن' : s < 90 ? 'قبل دقيقة' : s < 3600 ? `قبل ${Math.round(s / 60)} دقيقة` : 'قبل أكثر من ساعة'; };
+const dist = d => d < 1 ? Math.max(50, Math.round(d * 20) * 50) + ' متر' : d.toFixed(d < 10 ? 1 : 0) + ' كم';
+const trackBox = o => (me.role === 'customer' && o.status === 'onway') || (me.role === 'admin' && o.driver_name && ['onway', 'delivered', 'done'].includes(o.status)) ? `<div id="track" data-id="${o.id}"></div>`
+  : me.role === 'driver' && o.status === 'onway' ? `<div class="card row" id="share" data-id="${o.id}">${I('pin')}<span class="sp"><h3>موقعك يظهر للزبون</h3><span class="mut">لين تسلّم الطلب، ثم يوقف لحاله</span></span></div>` : '';
+async function trackTick() {
+  clearTimeout(cur.tkTimer); const box = $('#track'), share = $('#share'), id = (box || share)?.dataset.id; if (!id) return; cur.tkTimer = setTimeout(trackTick, 10000); if (document.hidden) return;
+  let r; try { r = await api('track/' + id); } catch { return; }
+  if (share && share.isConnected) { const off = !r.now || r.server - r.now.t > 120000; share.className = 'card row ' + (off ? 'note' : ''); share.innerHTML = off ? `${I('pin')}<span class="sp"><h3>موقعك ما يوصل للزبون</h3><span class="mut">شغّل الموقع (GPS) ثم اضغط الزر</span></span><button class="btn sm" data-a="share">تشغيل</button>` : `${I('pin')}<span class="sp"><h3>موقعك يظهر للزبون</h3><span class="mut">لين تسلّم الطلب، ثم يوقف لحاله</span></span>`; return; }
+  if (!box || !box.isConnected) return; const o = cur.order, k = cur.tk; if (!k || k.id !== id) return;
+  if (!r.now) { k.el.hidden = !r.live; k.txt.textContent = 'ننتظر أول موقع من جوال السائق…'; k.box.hidden = true; return; }
+  k.el.hidden = false; k.box.hidden = false; await leaflet(); const L_ = [r.now.lat, r.now.lng], left = r.dest ? km(r.now, r.dest) : null, old = r.server - r.now.t;
+  if (!k.map) { k.map = newMap(k.box, ...L_, 15, true); k.line = L.polyline([], { color: '#C4421B', weight: 5, opacity: .8 }).addTo(k.map); if (r.dest) L.marker([r.dest.lat, r.dest.lng], { interactive: false, icon: L.divIcon({ className: 'mk', html: PIN, iconSize: [38, 50], iconAnchor: [19, 49] }) }).addTo(k.map); k.car = L.marker(L_, { interactive: false, zIndexOffset: 500, icon: L.divIcon({ className: 'mk', html: `<span class="car driver">${P('driver')}</span>`, iconSize: [48, 48], iconAnchor: [24, 24] }) }).addTo(k.map); k.map.on('dragstart', () => { k.free = true; }); }
+  k.car.setLatLng(L_); k.line.setLatLngs(r.path.map(p => [p[0], p[1]]).concat(r.live ? [L_] : []));
+  if (!k.free) { const b = L.latLngBounds([L_]); if (r.dest) b.extend([r.dest.lat, r.dest.lng]); if (!r.live) r.path.forEach(p => b.extend([p[0], p[1]])); k.map.fitBounds(b, { padding: [44, 56], maxZoom: 16, animate: false }); }
+  k.ttl.textContent = r.live ? `السائق ${o.driver_name} في الطريق` : `مسار السائق ${o.driver_name}`;
+  k.txt.textContent = !r.live ? 'المسار محفوظ 7 أيام، ثم ينحذف.' : `${left == null ? '' : `باقي ${dist(left)} تقريبًا خط مستقيم. `}آخر تحديث ${ago(old)}${old > 180000 ? '، ممكن شبكة السائق ضعيفة' : ''}`;
+}
+function mountTrack() {
+  const box = $('#track'); if (!box) { if (cur.tk) { cur.tk.map?.remove(); cur.tk = null; } return trackTick(); }
+  const id = box.dataset.id; if (!cur.tk || cur.tk.id !== id) { cur.tk?.map?.remove(); const el = document.createElement('div'); el.className = 'card'; el.innerHTML = `<h2></h2><p class="mut"></p><div class="mapwrap" style="margin-top:10px"><div class="map trackmap"></div></div>`; cur.tk = { id, el, ttl: el.querySelector('h2'), txt: el.querySelector('p'), box: el.querySelector('.map') }; cur.tk.ttl.textContent = 'تتبع السائق'; cur.tk.txt.textContent = 'لحظة…'; cur.tk.box.hidden = true; el.hidden = me.role === 'admin'; }
+  box.append(cur.tk.el); cur.tk.map?.invalidateSize(); trackTick();
+}
+// جوال السائق يرسل موقعه: من التطبيق في الخلفية، ومن المتصفح ما دامت الصفحة مفتوحة
+function shareStart() {
+  try { if (window.Native?.track) return Native.track(); } catch {}
+  if (cur.shareW != null || !navigator.geolocation) return; let at = 0;
+  cur.shareW = navigator.geolocation.watchPosition(async p => { if (Date.now() - at < 10000) return; at = Date.now(); try { const r = await api('track', { points: [{ lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy, t: Date.now() }] }); if (!r.active) { navigator.geolocation.clearWatch(cur.shareW); cur.shareW = null; } } catch {} }, e => { if (e.code === 1) { navigator.geolocation.clearWatch(cur.shareW); cur.shareW = null; toast('اسمح للتطبيق بالموقع عشان يتابعك الزبون'); } }, { enableHighAccuracy: true, maximumAge: 5000 });
+}
 async function mountMaps() { const all = [...document.querySelectorAll('.map[data-lat]:not([data-on])')]; if (!all.length) return; try { await leaflet(); } catch { return; } for (const el of all) { if (!el.isConnected || el.dataset.on) continue; el.dataset.on = 1; newMap(el, +el.dataset.lat, +el.dataset.lng, 16, false); } }
 const mapView = (lat, lng) => `<div class="mapwrap"><div class="map" data-lat="${lat}" data-lng="${lng}" role="img" aria-label="موقع التوصيل على الخريطة"></div><span class="pinfix">${PIN}</span></div>`;
 // بُعد الزبون عن السائق، خط مستقيم
@@ -181,7 +210,7 @@ const V = {
     const o = cur.order = got, r = me.role, own = r !== 'driver' || o.driver_name;
     const call = (t, n, p) => p ? `<div class="line" style="align-items:center"><div class="sp"><span class="mut">${t}</span><h3>${esc(n)}</h3></div><a class="ib call" href="tel:${p}" aria-label="اتصال">${I('phone')}</a><a class="ib call" target="_blank" href="https://wa.me/${p.replace(/^0/, '966')}?text=${encodeURIComponent('بخصوص الطلب رقم ' + o.id + ' في مشاوير الليث')}" aria-label="واتساب">${I('chat')}</a></div>` : '';
     const map = o.lat != null ? `https://www.google.com/maps/search/?api=1&query=${o.lat},${o.lng}` : '';
-    return bar('الطلب رقم ' + o.id) + `<div class="wrap stack">${nowCard(o).replace('<div class="now">', '<div class="now">' + voyage(o))}${billCard(o)}${askCard(o)}${offersCard(o)}
+    return bar('الطلب رقم ' + o.id) + `<div class="wrap stack">${nowCard(o).replace('<div class="now">', '<div class="now">' + voyage(o))}${trackBox(o)}${billCard(o)}${askCard(o)}${offersCard(o)}
       <div class="card bill"><h2>فاتورة الطلب</h2>${o.items.map(i => `<div class="line"><b class="num">${i.qty}×</b><span class="sp">${esc(i.name)}</span>${sar(i.price * i.qty)}</div>`).join('')}${o.note ? `<div class="line" style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(o.note)}</div>` : ''}
         <div class="line"><span class="sp">${esc(o.shop_name)}</span>${o.total == null ? '<span class="mut">بانتظار تسعير المحل</span>' : sar(o.total)}</div>${o.fee != null ? `<div class="line"><span class="sp">أجر السائق</span>${sar(o.fee)}</div>` : ''}
         ${o.total != null && (o.fee_status === 'agreed' || !o.delivery) ? `<div class="line tot"><b class="sp">الإجمالي نقدًا</b>${sar(o.total + (o.fee || 0))}</div>` : ''}${o.total != null && r !== 'driver' ? `<button class="btn sec w" style="margin-top:12px" data-a="pdf">${I('orders')}${r === 'customer' ? 'ملف PDF للطلب' : 'أرسل PDF للزبون'}</button>` : ''}</div>
@@ -207,7 +236,7 @@ const V = {
     <button class="card row" data-a="pw">${I('gear')}<span class="sp">تغيير كلمة المرور</span>${I('go')}</button><button class="card row" data-go="about">${I('info')}<span class="sp">عن التطبيق</span>${I('go')}</button><button class="card row" data-a="logout">${I('out')}<span class="sp">تسجيل الخروج</span></button>
     ${me.role === 'customer' && !me.as ? '<button class="card row" style="color:var(--bad)" data-a="delme">' + I('trash') + '<span class="sp">حذف حسابي</span></button>' : ''}</div>`;
   },
-  async about() { return scene(`<button class="ib" data-a="back" aria-label="رجوع">${I('back')}</button><h1>مشاوير الليث</h1><p>محلات المحافظة وسائقوها في مكان واحد</p>`, 'tall') + `<div class="wrap stack"><div class="card"><div class="line"><span class="sp mut">إعداد</span><b>محمد فايز المهداوي</b></div><div class="line"><span class="sp mut">للتواصل</span><a href="mailto:binfaiz@gmail.com">binfaiz@gmail.com</a></div><div class="line"><span class="sp mut">الإصدار</span><span class="num">1.7</span></div></div></div>`; },
+  async about() { return scene(`<button class="ib" data-a="back" aria-label="رجوع">${I('back')}</button><h1>مشاوير الليث</h1><p>محلات المحافظة وسائقوها في مكان واحد</p>`, 'tall') + `<div class="wrap stack"><div class="card"><div class="line"><span class="sp mut">إعداد</span><b>محمد فايز المهداوي</b></div><div class="line"><span class="sp mut">للتواصل</span><a href="mailto:binfaiz@gmail.com">binfaiz@gmail.com</a></div><div class="line"><span class="sp mut">الإصدار</span><span class="num">1.8</span></div></div></div>`; },
   // المحل
   async products(id) {
     const sid = me?.role === 'shop' ? me.shop.id : id; if (!sid) return go(start());
@@ -335,7 +364,7 @@ const pdfSheet = fresh => {
 
 // ---- الأوامر
 const feeSheet = (id, act, v = '') => sheet(`<form class="stack" data-f="fee" data-id="${id}" data-act="${act}"><h2>كم أجر التوصيل؟</h2>${field('المبلغ بالريال', 'fee', v, 'inputmode="decimal" required')}<p class="mut">يوصل عرضك للزبون مع عروض بقية السائقين، وهو يختار.</p><button class="btn w">إرسال للزبون</button><button type="button" class="btn sec w" data-a="shut">رجوع</button></form>`);
-const act = async (v, b = {}) => { const o = await api(`orders/${cur.order.id}/${v}`, b); shut(); watch(); if (v === 'approve') cur.offer = o.id; if (o.gone) go(start()); else draw(true); };
+const act = async (v, b = {}) => { const o = await api(`orders/${cur.order.id}/${v}`, b); shut(); watch(); if (v === 'approve') cur.offer = o.id; if (v === 'pick') shareStart(); if (o.gone) go(start()); else draw(true); };
 const A = {
   back: () => window.appBack(), shut, yes: async () => { const f = yes; shut(); await f(); }, logout: async () => { try { await api('logout', {}); } catch {} signOut(); },
   q: async e => {
@@ -366,6 +395,7 @@ const A = {
     stopGps(); const c = cur.map.getCenter(); form.lat = +c.lat.toFixed(6); form.lng = +c.lng.toFixed(6); form.spot = true; shut(); $('#spot').innerHTML = spot(); mountMaps();
     const r = await api(`short?lat=${form.lat}&lng=${form.lng}`).catch(() => ({})), i = $('[name=short]'); if (i && r.short) { i.value = r.short; toast('عنوانك المختصر ' + r.short); }
   },
+  share: () => { shareStart(); toast('شغّلنا مشاركة موقعك'); setTimeout(trackTick, 6000); },
   far: () => { store.set('far', 1); locate(true); },
   copy: async e => { try { await navigator.clipboard.writeText(e.dataset.v); toast('انتسخ'); } catch { toast(e.dataset.v); } },
   choose: e => { const f = cur.order.offers.find(x => x.driver == e.dataset.id); ask(`تختار ${esc(f.name)}؟`, `أجر التوصيل ${f.fee} ريال، تدفعه نقدًا عند الاستلام.`, 'أختاره', () => act('choose', { driver: f.driver, fee: f.fee })); },
@@ -418,8 +448,8 @@ const A = {
   },
   problem: () => sheet(`<form class="stack" data-f="problem"><h2>وش المشكلة؟</h2><label class="f">توصل للإدارة والمحل والسائق<textarea class="in" name="reason" required maxlength="300" placeholder="ما وصلني الطلب، أو ناقص صنف"></textarea></label><button class="btn w">إرسال البلاغ</button><button type="button" class="btn sec w" data-a="shut">رجوع</button></form>`),
   act: async e => {
-    const v = e.dataset.v, Q = { ask: ['تطلب إلغاء الطلب؟', 'المحل بدأ فيه، فلازم يوافق على الإلغاء.', 'طلب الإلغاء'], cancel: ['تلغي الطلب؟', 'ما تقدر ترجعه بعد الإلغاء.', 'إلغاء الطلب'], confirm: ['استلمت طلبك كامل؟', 'بعد التأكيد يكتمل الطلب وما تقدر ترسل بلاغًا عنه.', 'نعم، استلمته'], admin_done: ['تنهي الطلب كمكتمل؟', 'ينقفل البلاغ إن وُجد، ويوصل تنبيه للجميع.', 'إنهاء الطلب'], release: ['تعتذر عن المشوار؟', 'الزبون يختار سائقًا غيرك، وما يظهر لك مرة ثانية.', 'أعتذر'], admin_cancel: ['تلغي الطلب؟', 'يوصل تنبيه للزبون والمحل والسائق.', 'إلغاء الطلب'], unassign: ['تسحب الطلب من السائق؟', 'يرجع لبقية السائقين.', 'سحب'] }[v];
-    if (Q) ask(...Q, () => act(v, v === 'ask' ? { type: 'cancel' } : {}), !['confirm', 'admin_done'].includes(v)); else await act(v, v === 'accept' ? { seen: cur.order.total } : v === 'ask_ok' ? { type: cur.order.ask.type } : v === 'ask_accept' ? { total: cur.order.ask.total } : {});
+    const v = e.dataset.v, Q = { pick: ['استلمت الطلب من المحل؟', 'يشوف الزبون موقعك على الخريطة من الآن لين تسلّم الطلب، ثم يوقف لحاله.', 'نعم، استلمته'], ask: ['تطلب إلغاء الطلب؟', 'المحل بدأ فيه، فلازم يوافق على الإلغاء.', 'طلب الإلغاء'], cancel: ['تلغي الطلب؟', 'ما تقدر ترجعه بعد الإلغاء.', 'إلغاء الطلب'], confirm: ['استلمت طلبك كامل؟', 'بعد التأكيد يكتمل الطلب وما تقدر ترسل بلاغًا عنه.', 'نعم، استلمته'], admin_done: ['تنهي الطلب كمكتمل؟', 'ينقفل البلاغ إن وُجد، ويوصل تنبيه للجميع.', 'إنهاء الطلب'], release: ['تعتذر عن المشوار؟', 'الزبون يختار سائقًا غيرك، وما يظهر لك مرة ثانية.', 'أعتذر'], admin_cancel: ['تلغي الطلب؟', 'يوصل تنبيه للزبون والمحل والسائق.', 'إلغاء الطلب'], unassign: ['تسحب الطلب من السائق؟', 'يرجع لبقية السائقين.', 'سحب'] }[v];
+    if (Q) ask(...Q, () => act(v, v === 'ask' ? { type: 'cancel' } : {}), !['confirm', 'admin_done', 'pick'].includes(v)); else await act(v, v === 'accept' ? { seen: cur.order.total } : v === 'ask_ok' ? { type: cur.order.ask.type } : v === 'ask_accept' ? { total: cur.order.ask.total } : {});
   },
   pw: () => sheet(`<form class="stack" data-f="pw"><h2>تغيير كلمة المرور</h2>${field('الحالية', 'old', '', 'type="password" dir="ltr" required')}${field('الجديدة', 'password', '', 'type="password" dir="ltr" minlength="6" required', '6 خانات أو أكثر')}<button class="btn w">حفظ</button><button type="button" class="btn sec w" data-a="shut">رجوع</button></form>`),
   delme: () => ask('تحذف حسابك؟', 'يُحذف اسمك وجوالك وعنوانك نهائيًا.', 'حذف الحساب', async () => { await api('me', null, 'DELETE'); signOut(); toast('انحذف حسابك'); }, 1),
@@ -463,7 +493,7 @@ async function draw(quiet) {
   const [r, a] = (location.hash.slice(1) || start()).split('/'), n = ++seq; const page = Object.hasOwn(V, r) ? r : start();
   if (!quiet) { form = {}; shut(); } route = page; nav();
   if (!quiet && page !== cur.page) app.innerHTML = '<p class="load">لحظة…</p>';
-  try { const h = await V[page](a); if (n !== seq || h == null) return; const f = quiet && $('[data-find]')?.value, foc = f && document.activeElement?.matches('[data-find]'); app.innerHTML = h; mountMaps(); if (page === 'order' && cur.offer && cur.offer === cur.order.id) { cur.offer = null; if (cur.order.total != null) setTimeout(() => route === 'order' && pdfSheet(cur.order.status === 'new')); } if (f && $('[data-find]')) { const i = $('[data-find]'); i.value = f; i.dispatchEvent(new Event('input', { bubbles: true })); if (foc) i.focus(); } cur.page = page; if (!quiet) scrollTo(0, 0); nav(); }
+  try { const h = await V[page](a); if (n !== seq || h == null) return; const f = quiet && $('[data-find]')?.value, foc = f && document.activeElement?.matches('[data-find]'); app.innerHTML = h; mountMaps(); mountTrack(); if (page === 'order' && me?.role === 'driver' && cur.order?.status === 'onway' && !quiet) shareStart(); if (page === 'order' && cur.offer && cur.offer === cur.order.id) { cur.offer = null; if (cur.order.total != null) setTimeout(() => route === 'order' && pdfSheet(cur.order.status === 'new')); } if (f && $('[data-find]')) { const i = $('[data-find]'); i.value = f; i.dispatchEvent(new Event('input', { bubbles: true })); if (foc) i.focus(); } cur.page = page; if (!quiet) scrollTo(0, 0); nav(); }
   catch (e) { if (n !== seq) return; if (quiet && e.code === 404) { fail(e); return go(start()); } if (quiet) return; app.innerHTML = bar('', page !== start()) + empty('info', esc(e.message), '', '<button class="btn" data-a="retry">حاول مرة ثانية</button>'); }
 }
 A.retry = () => draw();
@@ -471,7 +501,7 @@ const LIVE = ['orders', 'order', 'pool', 'customers'], isLive = () => LIVE.inclu
 async function poll() {
   clearTimeout(timer);
   if (token && !document.hidden) try {
-    const r = await api('notify?since=' + last); if (last) r.events.filter(e => !$('#sheet').hidden || location.hash !== '#order/' + e.order).forEach(e => toast(e.title, e.body, e.order)); last = Math.max(r.last, last);
+    const r = await api('notify?since=' + last); if (last) r.events.forEach(e => toast(e.title, e.body, e.order)); last = Math.max(r.last, last);
     if (r.rev !== rev && $('#sheet').hidden) { rev = r.rev; if (isLive()) draw(true); } // النافذة مفتوحة: نحدّث بعد إغلاقها
   } catch {}
   timer = setTimeout(poll, 5000);

@@ -32,6 +32,7 @@ alter table users add column if not exists verified bool not null default false;
 alter table users add column if not exists lat float8; alter table users add column if not exists lng float8; alter table users add column if not exists short_address text not null default '';
 alter table orders add column if not exists bill_sent timestamptz; alter table orders add column if not exists bill_stale bool not null default false;
 alter table orders add column if not exists short_address text not null default '';
+create table if not exists tracks(order_id int primary key references orders(id) on delete cascade, data jsonb not null, updated timestamptz not null default now());
 create table if not exists codes(user_id int primary key references users(id) on delete cascade, code text not null, expires timestamptz not null, tries int not null default 0, sent bool not null default false, auto bool not null default false, created timestamptz default now());
 create table if not exists offers(order_id int not null references orders(id) on delete cascade, driver_id int not null references users(id) on delete cascade, fee numeric(7,2) not null, created timestamptz default now(), primary key(order_id,driver_id));
 insert into offers(order_id,driver_id,fee) select id,driver_id,fee from orders where fee_status='offered' and driver_id is not null on conflict do nothing;
@@ -45,6 +46,7 @@ create table if not exists settings(key text primary key, value jsonb not null);
 insert into settings values('areas','["مدينة الليث"]') on conflict do nothing;
 `;
 
+const KIND = { market: 'السوبر ماركت', restaurant: 'المطعم', cafe: 'البوفيه', laundry: 'المغسلة', carwash: 'المغسلة' };
 const CATS = ['market', 'restaurant', 'cafe', 'laundry', 'carwash'];
 const DONE = ['done', 'rejected', 'cancelled'];
 const POOL = ['waiting', 'preparing', 'ready'];
@@ -84,7 +86,30 @@ const sweep = async () => {
   if (Date.now() - swept < 6e5) return; swept = Date.now();
   const r = await q(`update orders set status='done', updated=now(), history=history||$1::jsonb where status='delivered' and not problem and updated < now()-interval '12 hours' returning id`, [JSON.stringify([{ s: 'done', by: 'auto', t: new Date().toISOString() }])]);
   if (r.length) touch();
+  await q(`delete from tracks where updated < now()-interval '7 days'`);
 };
+// ---- تتبع السائق: من استلام الطلب حتى تسليمه فقط
+// الموقع الحي في الذاكرة، والمسار يُحفظ كل دقيقة ويُحذف بعد 7 أيام
+const live = new Map();
+const meters = (a, b) => { const r = Math.PI / 180, h = Math.sin((b.lat - a.lat) * r / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin((b.lng - a.lng) * r / 2) ** 2; return 12742000 * Math.asin(Math.sqrt(h)); };
+const trackStart = o => live.set(o.id, { id: o.id, driver: o.driver_id, customer: o.customer_id, name: o.driver_name, shop: o.shop_name, dest: o.lat == null ? null : { lat: o.lat, lng: o.lng }, now: null, path: [], near: false, saved: 0 });
+const trackSave = async t => { t.saved = Date.now(); await q('insert into tracks(order_id,data) values($1,$2) on conflict(order_id) do update set data=$2,updated=now()', [t.id, JSON.stringify({ now: t.now, path: t.path, near: t.near })]); };
+const trackEnd = async id => { const t = live.get(id); live.delete(id); if (t && t.path.length) await trackSave(t); };
+// بعد إعادة تشغيل السيرفر نرجع المشاوير الجارية من قاعدة البيانات
+const trackLoad = async () => { for (const o of await q(`select o.id,o.driver_id,o.customer_id,o.lat,o.lng,s.name shop_name,d.name driver_name,t.data from orders o join shops s on s.id=o.shop_id join users d on d.id=o.driver_id left join tracks t on t.order_id=o.id where o.status='onway'`)) { trackStart(o); if (o.data) Object.assign(live.get(o.id), o.data); } };
+async function trackAdd(driver, points) {
+  const mine = [...live.values()].filter(t => t.driver === driver); if (!mine.length) return false;
+  const good = (Array.isArray(points) ? points : []).slice(-200).map(p => ({ lat: Number(p?.lat), lng: Number(p?.lng), acc: Number(p?.acc), t: Number(p?.t) })).filter(p => Math.abs(p.lat) <= 90 && Math.abs(p.lng) <= 180 && p.acc >= 0 && p.acc <= 300 && p.t > Date.now() - 36e5 && p.t < Date.now() + 12e4).sort((a, b) => a.t - b.t);
+  for (const t of mine) {
+    for (const p of good) {
+      if (t.now && p.t <= t.now.t) continue; t.now = { lat: p.lat, lng: p.lng, acc: Math.round(p.acc), t: Math.min(p.t, Date.now()) };
+      const last = t.path[t.path.length - 1]; if (p.acc <= 80 && t.path.length < 2000 && (!last || meters({ lat: last[0], lng: last[1] }, p) > 25)) t.path.push([+p.lat.toFixed(5), +p.lng.toFixed(5), t.now.t]);
+    }
+    if (t.dest && t.now && !t.near && t.now.acc <= 150 && meters(t.now, t.dest) < 500) { t.near = true; notify(t.customer, `السائق ${t.name} قريب منك`, `طلبك رقم ${t.id} من ${t.shop} على وصول، جهّز المبلغ`, t.id); }
+    if (good.length && Date.now() - t.saved > 60000) await trackSave(t);
+  }
+  return true;
+}
 const dropSessions = async uid => { await q('delete from sessions where user_id=$1', [uid]); sess.clear(); };
 
 const hits = new Map();
@@ -236,12 +261,12 @@ const ACTIONS = {
   }],
   approve: ['customer', async o => {
     if (o.status !== 'quoted') bad('الطلب ليس بانتظار موافقتك');
-    await start(o); notify(o.owner_id, 'وافق الزبون على السعر', `الطلب رقم ${o.id}، ابدأ التجهيز`, o.id);
+    await start(o); notify(o.owner_id, 'وافق الزبون على السعر', `الطلب رقم ${o.id}، ابدأ التجهيز`, o.id); notify(o.customer_id, `${KIND[o.category]} استلم طلبك`, `${o.shop_name} استلم الطلب رقم ${o.id} وبدأ تجهيزه`, o.id);
   }],
   confirm: ['customer', async o => {
     if (!['onway', 'delivered'].includes(o.status)) bad('الطلب ما تسلّم بعد');
     await move(o, { status: 'done', problem: false }, 'true', [], 'customer');
-    for (const id of [o.driver_id, o.owner_id]) notify(id, 'أكد الزبون الاستلام', `الطلب رقم ${o.id} اكتمل`, o.id);
+    for (const id of [o.driver_id, o.owner_id]) notify(id, `العميل ${o.customer_name} أكد الاستلام`, `الطلب رقم ${o.id} اكتمل`, o.id); await trackEnd(o.id);
     if (o.problem) await tellAdmin('انحلت المشكلة', `الزبون أكد استلام الطلب رقم ${o.id}`, o.id);
   }],
   problem: ['customer', async (o, u, b) => {
@@ -258,7 +283,7 @@ const ACTIONS = {
     if (o.total == null) {
       const total = money(b.total, 'المبلغ');
       await move(o, { status: 'quoted', total }); notify(o.customer_id, 'وصلك سعر الطلب', `${o.shop_name}: ${total} ريال، وافق عشان يبدأ التجهيز`, o.id);
-    } else { await start(o); notify(o.customer_id, 'قُبل طلبك', `${o.shop_name} استلم الطلب رقم ${o.id}`, o.id); }
+    } else { await start(o); notify(o.customer_id, `${KIND[o.category]} استلم طلبك`, `${o.shop_name} استلم الطلب رقم ${o.id} وبدأ تجهيزه`, o.id); }
   }],
   reject: ['shop', async (o, u, b) => {
     if (!['new', 'quoted'].includes(o.status)) bad('ما ينرفض الطلب بعد قبوله، تواصل مع الإدارة');
@@ -279,7 +304,7 @@ const ACTIONS = {
   billed: ['shop', async o => { if (o.total == null) bad('حدد مبلغ الطلب أولًا'); await q('update orders set bill_sent=now(),bill_stale=false where id=$1', [o.id]); touch(); }],
   handover: ['shop', async o => {
     if (o.delivery || o.status !== 'ready') bad('ما يمكن تسليمه الآن'); if (o.bill_stale) bad('أرسل للزبون ملف الطلب المعدّل أولًا'); if (pending(o)) bad('رد على طلب الزبون أولًا');
-    await move(o, { status: 'delivered' }); notify(o.customer_id, 'أكّد استلام طلبك', `${o.shop_name} يقول إنه سلّمك الطلب`, o.id);
+    await move(o, { status: 'delivered' }); notify(o.customer_id, 'تم تسليم الطلب لك', `سلّمك ${o.shop_name} الطلب رقم ${o.id}. افتحه وأكّد الاستلام`, o.id); notify(o.owner_id, `تم تسليم الطلب للعميل ${o.customer_name}`, `الطلب رقم ${o.id}`, o.id);
   }],
   // السائق
   // عرض سعر من السائق، والزبون يختار من بين العروض
@@ -297,6 +322,7 @@ const ACTIONS = {
     if (o.driver_id || !POOL.includes(o.status)) bad('ما يمكن اختيار سائق الآن', 409);
     const f = o.offers.find(x => x.driver === Number(b.driver)); if (!f) bad('السائق سحب عرضه، اختر غيره', 409); if (f.fee !== Number(b.fee)) bad('السائق عدّل سعره، راجعه ثم اختر', 409);
     await move(o, { driver_id: f.driver, fee: f.fee, fee_status: 'agreed' }, 'driver_id is null');
+    notify(o.customer_id, `تم قبول طلبك من السائق ${f.name}`, `يوصل الطلب رقم ${o.id} من ${o.shop_name} بـ ${f.fee} ريال`, o.id); notify(o.owner_id, `السائق ${f.name} بيستلم الطلب`, `الطلب رقم ${o.id} للزبون ${o.customer_name}`, o.id);
     notify(f.driver, 'الزبون اختارك', `الطلب رقم ${o.id} من ${o.shop_name}، أجرك ${f.fee} ريال`, o.id);
     for (const x of o.offers) if (x.driver !== f.driver) notify(x.driver, 'الزبون اختار سائقًا ثانيًا', `الطلب رقم ${o.id} من ${o.shop_name}`);
   }],
@@ -308,22 +334,22 @@ const ACTIONS = {
   collect: ['driver', async (o, u) => {
     if (o.driver_id !== u.id || o.status !== 'waiting') bad('ما يمكن الآن'); if (pending(o)) bad('الزبون طلب تعديلًا، انتظر رد المحل');
     if (o.fee_status !== 'agreed') bad('انتظر موافقة الزبون على الأجر');
-    await move(o, { status: 'collected' }); notify(o.owner_id, 'ملابس في الطريق', `السائق استلم ملابس الطلب رقم ${o.id}`, o.id); notify(o.customer_id, 'السائق استلم الملابس', `في الطريق إلى ${o.shop_name}`, o.id);
+    await move(o, { status: 'collected' }); notify(o.owner_id, 'ملابس في الطريق', `السائق ${u.name} استلم ملابس الطلب رقم ${o.id}`, o.id); notify(o.customer_id, `السائق ${u.name} استلم الملابس`, `في الطريق إلى ${o.shop_name}`, o.id);
   }],
   pick: ['driver', async (o, u) => {
     if (o.driver_id === u.id && o.bill_stale) bad('الطلب تعدّل، والمحل لازم يرسل للزبون الملف المعدّل قبل ما تستلمه');
     if (o.driver_id !== u.id || o.status !== 'ready') bad('الطلب ما جهز بعد'); if (pending(o)) bad('الزبون طلب تعديلًا، انتظر رد المحل');
     if (o.fee_status !== 'agreed') bad('انتظر موافقة الزبون على الأجر');
-    await move(o, { status: 'onway' }); notify(o.customer_id, 'طلبك في الطريق', `${u.name} استلمه من ${o.shop_name}`, o.id); notify(o.owner_id, 'استلم السائق الطلب', `أرسل الآن ملف الطلب رقم ${o.id} للزبون على واتساب`, o.id);
+    await move(o, { status: 'onway' }); trackStart(o); notify(o.customer_id, `السائق ${u.name} استلم طلبك`, `استلمه من ${o.shop_name} وهو في الطريق لك. تابعه على الخريطة`, o.id); notify(o.owner_id, `السائق ${u.name} استلم الطلب`, `أرسل الآن ملف الطلب رقم ${o.id} للزبون على واتساب`, o.id);
   }],
   deliver: ['driver', async (o, u) => {
     if (o.driver_id !== u.id || o.status !== 'onway') bad('ما يمكن الآن');
-    await move(o, { status: 'delivered' }); notify(o.customer_id, 'أكّد استلام طلبك', `${u.name} يقول إنه سلّمك الطلب`, o.id);
+    await move(o, { status: 'delivered' }); await trackEnd(o.id); notify(o.customer_id, 'تم تسليم الطلب لك', `سلّمك السائق ${u.name} الطلب رقم ${o.id} من ${o.shop_name}. افتحه وأكّد الاستلام`, o.id); notify(o.owner_id, `تم تسليم الطلب للعميل ${o.customer_name}`, `سلّمه السائق ${u.name}، الطلب رقم ${o.id}`, o.id);
   }],
   // الإدارة
   admin_cancel: ['admin', async o => {
     if (DONE.includes(o.status)) bad('الطلب منتهي');
-    await move(o, { status: 'cancelled', reason: 'ألغته الإدارة' }); for (const id of [o.customer_id, o.owner_id, o.driver_id]) notify(id, 'ألغت الإدارة الطلب', `الطلب رقم ${o.id}`, o.id);
+    await move(o, { status: 'cancelled', reason: 'ألغته الإدارة' }); await trackEnd(o.id); for (const id of [o.customer_id, o.owner_id, o.driver_id]) notify(id, 'ألغت الإدارة الطلب', `الطلب رقم ${o.id}`, o.id);
   }],
   admin_done: ['admin', async o => {
     if (o.status !== 'delivered') bad('ما يمكن إنهاء الطلب قبل تسليمه');
@@ -418,6 +444,13 @@ async function api(req, url, b) {
     return { rev, last: lastEv, active: busy.get(u.id), events: since ? (events.get(u.id) || []).filter(e => e.id > since) : [] };
   }
   if (k === 'GET me') return mine();
+  if (k === 'POST track') { if ((u.as || u.role) !== 'driver') bad('هذه الصفحة ليست لحسابك', 403); return { active: await trackAdd(u.id, b.points) }; }
+  if (k === 'GET track') {
+    const id = int(p[1]), t = live.get(id);
+    if (t) { if (!(u.role === 'admin' || (u.role === 'customer' && t.customer === u.id) || (u.role === 'driver' && t.driver === u.id))) bad('غير موجود', 404); return { live: true, now: t.now, dest: t.dest, path: u.role === 'admin' || [...live.values()].filter(x => x.driver === t.driver).length < 2 ? t.path : [], server: Date.now() }; }
+    if (u.role !== 'admin') return { live: false };
+    const x = await one('select t.data,o.lat,o.lng from tracks t join orders o on o.id=t.order_id where t.order_id=$1', [id]); return x ? { live: false, now: x.data.now, dest: x.lat == null ? null : { lat: x.lat, lng: x.lng }, path: x.data.path, server: Date.now() } : { live: false };
+  }
   if (['verify', 'resend', 'phone'].includes(p[0])) {
     need(u, 'customer'); const x = await one('select u.verified,u.phone,c.code,c.sent,c.auto,c.tries,c.expires<now() old from users u left join codes c on c.user_id=u.id where u.id=$1', [u.id]);
     if (u.as || x.verified) return { verified: true };
@@ -452,7 +485,7 @@ async function api(req, url, b) {
   }
   if (k === 'DELETE me') {
     need(u, 'customer'); if (u.as) bad('حذف هذا الحساب يكون عن طريق الإدارة'); if (await one('select 1 from orders where customer_id=$1 and not status = any($2)', [u.id, DONE])) bad('عندك طلب جاري، احذف الحساب بعد ما ينتهي');
-    await dropSessions(u.id); await q(`update orders set address='',receiver='',short_address='',lat=null,lng=null,note='' where customer_id=$1`, [u.id]);
+    await dropSessions(u.id); await q('delete from tracks where order_id in (select id from orders where customer_id=$1)', [u.id]); await q(`update orders set address='',receiver='',short_address='',lat=null,lng=null,note='' where customer_id=$1`, [u.id]);
     await q(`update users set name='حساب محذوف',phone=$1,pass=$2,area='',address='',lat=null,lng=null,short_address='',active=false where id=$3`, ['x' + u.id, dummy, u.id]); return {};
   }
   if (k === 'POST online') { need(u, 'driver', 'admin'); await q('update users set online=$1 where id=$2', [!!b.online, u.id]); touch(); return me(u.id); }
@@ -589,7 +622,7 @@ http.createServer(async (req, res) => {
 }).listen(env.PORT || 3000, async () => {
   try {
     dummy = await hashPass(crypto.randomBytes(12).toString('hex'));
-    await db.query(SCHEMA);
+    await db.query(SCHEMA); await trackLoad();
     if (env.ADMIN_PHONE && env.ADMIN_PASSWORD) await q(`insert into users(role,name,phone,pass) values('admin','الإدارة',$1,$2) on conflict(phone) do update set role='admin',pass=$2,active=true`, [phoneOf(env.ADMIN_PHONE), await hashPass(passOf(env.ADMIN_PASSWORD))]);
     else console.warn('ضع ADMIN_PHONE و ADMIN_PASSWORD لإنشاء حساب الإدارة');
     console.log('مشاوير الليث شغال');
